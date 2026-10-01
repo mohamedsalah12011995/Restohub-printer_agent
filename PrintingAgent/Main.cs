@@ -1,0 +1,648 @@
+﻿using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.Extensions.DependencyInjection;
+using Newtonsoft.Json;
+using System.Collections.Generic;
+using System.Data;
+using System.Drawing;
+using System.IO;
+using System.Threading.Tasks;
+using System.Net.Sockets;
+using System.Text;
+using PrintingAgent.Models;
+using System.Threading.Channels;
+using Microsoft.Reporting.WebForms;
+using PdfiumViewer;
+using ESCPOS_NET.Emitters;
+using ESCPOS_NET.Utilities;
+using ESCPOS_NET.Extensions;
+using ESCPOS_NET;
+using Color = System.Drawing.Color;
+using Microsoft.ReportingServices.Interfaces;
+using System.Data.SqlClient;
+using System.Net.Http;
+using System.ComponentModel.Composition.Primitives;
+using System.Linq;
+
+namespace PrintingAgent
+{
+    public partial class Main : Form
+    {
+        public const int WM_NCLBUTTONDOWN = 0xA1;
+        public const int HT_CAPTION = 0x2;
+
+        [DllImportAttribute("user32.dll")]
+        public static extern int SendMessage(IntPtr hWnd, int Msg, int wParam, int lParam);
+
+        [DllImportAttribute("user32.dll")]
+        public static extern bool ReleaseCapture();
+
+        public Main(string[] args)
+        {
+            InitializeComponent();
+            Instance = this;
+
+        }
+        public static Main Instance { get; private set; }
+        public bool StopPrinting = false;
+        public bool PausePrinting = false;
+
+        //   public Queue<int> Orders = new Queue<int>();
+        public static string[] settingArg;
+
+        public static Setting Setting = new Setting("", "", "", "", "","","");
+
+
+        public static Auth auth = new Auth("", "", "", "", false);
+        public List<string> onLineUsers = new List<string>();
+
+        public bool connected = false;
+
+
+        public static List<LogEx> logs = new List<LogEx>();
+        public static List<FailedPrint> FailedPrints = new List<FailedPrint>();
+
+        public static List<LogEx> status = new List<LogEx>();
+
+
+        #region signalr
+
+        public HubConnection Connection;
+
+
+
+        public async Task InitSignalR()
+        {
+            try
+            {
+                Connection = new HubConnectionBuilder()
+                    .WithUrl(Setting.ServerURL + Setting.SignalrURL)
+                    .WithAutomaticReconnect()
+                    .AddJsonProtocol()
+                    .Build();
+
+                Connection.On<int>("Print", orderId =>
+                {
+                    this.Invoke(async () =>
+                    {
+                        //  Orders.Enqueue(orderId);
+                        await _printChannel.Writer.WriteAsync((orderId,1));
+                        ChangeGridData(
+                            dgv1,
+                            "NewOrder",
+                            orderId.ToString(),"",
+                            DateTime.Now.ToString(),
+                            Color.LightBlue);
+                    });
+                });
+
+                Connection.On<string>("Register", res =>
+                {
+                    this.Invoke(() =>
+                    {
+                        ChangeLabelInfo(statusLb, res);
+                        status.Add(new LogEx("Register", res, DateTime.Now));
+                    });
+                });
+
+                Connection.Reconnected += async (id) =>
+                {
+                    var res = await Connection.InvokeAsync<string>(
+                        "Register",
+                        auth.BranchPrintingCode);
+
+                    this.Invoke(() =>
+                    {
+                        ChangeLabelInfo(statusLb, "Reconnect - " + res);
+                        status.Add(new LogEx("Reconnect", res, DateTime.Now));
+                    });
+                };
+
+                Connection.Reconnecting += error =>
+                {
+                    this.Invoke(() =>
+                    {
+                        ChangeLabelInfo(statusLb, "Reconnecting...");
+                    });
+
+                    return Task.CompletedTask;
+                };
+
+                Connection.Closed += error =>
+                {
+                    this.Invoke(() =>
+                    {
+                        ChangeLabelInfo(statusLb, "Connection Closed");
+                    });
+
+                    return Task.CompletedTask;
+                };
+
+                await Connection.StartAsync();
+
+                var reg = await Connection.InvokeAsync<string>(
+                    "Register",
+                    auth.BranchPrintingCode);
+
+                ChangeLabelInfo(statusLb, reg);
+
+                status.Add(new LogEx("Register", reg, DateTime.Now));
+
+                connected = true;
+                await StartPrintingWorker();
+                await StartUnPrintingWorker();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(ex.Message);
+            }
+
+        }
+        #endregion
+
+        public static readonly Channel<(int orderId,int times)> _printChannel = Channel.CreateUnbounded<(int,int)>();
+       // public static readonly HashSet<int> _FailedPrintOrders = [];
+        public static readonly Channel<(PrintRecord order,int times)> _UnPrintChannel = Channel.CreateUnbounded<(PrintRecord, int)>();
+
+        private readonly CancellationTokenSource _cts = new();
+
+        //  public bool PausePrinting { get; set; }
+        async Task StartPrintingWorker()
+        {
+            while (await _printChannel.Reader.WaitToReadAsync(_cts.Token))
+            {
+                while (_printChannel.Reader.TryRead(out var order))
+                {
+                    while (PausePrinting)
+                        await Task.Delay(1000);
+
+                    await PrintOrderAsync(order.orderId,order.times);
+                    await Task.Delay(3000);
+                }
+            }
+        }
+
+        async Task StartUnPrintingWorker()
+        {
+            while (await _UnPrintChannel.Reader.WaitToReadAsync(_cts.Token))
+            {
+                while (_UnPrintChannel.Reader.TryRead(out var order))
+                {
+                    while (PausePrinting)
+                        await Task.Delay(1000);
+
+                    ChangeGridData(dgv1,$"Retry Printing {order.times}",order.order.PrintData.Id.ToString(),order.order.Printer.Name?? order.order.Printer.IPAddress, DateTime.Now.ToString(),Color.LightBlue);
+                    await SendToPrinter(order.order, order.times);
+                    await Task.Delay(3000);
+                }
+            }
+        }
+
+        private async Task PrintOrderAsync(int orderId,int times)
+        {
+            if(times > 5)
+            {
+                logs.Add(new LogEx($"PrintOrderAsync", $" Order #{orderId} Failed after 5 attempts", DateTime.Now));
+                FailedPrints.Add(new FailedPrint( orderId,"Failed Get From Api",DateTime.Now));
+                return;
+            }
+            try
+            {
+                var url =
+                    $"{Setting.ServerURL}{Setting.GetOrderRecipeAPI}/{orderId}";
+
+                var responseJson =
+                    await HttpHelper.Get(url, auth.Token);
+
+                var apiRes =
+                    JsonConvert.DeserializeObject<PrintResult>(responseJson);
+
+                if (apiRes?.Header?.Success != true)
+                {
+                    logs.Add(new LogEx("PrintOrderAsync", apiRes?.Header?.Message, DateTime.Now));
+                    await _printChannel.Writer.WriteAsync((orderId, ++times));
+                    return;
+                }
+
+                foreach (var job in apiRes.Data)
+                {
+                    //await Task.Run(async () =>
+                    //{
+                        if (job.Printer.IsDefault != true)
+                            job.PrintData.OrderItems = job.PrintData.OrderItems.Where(x => x.IsPrinted == false).ToList();
+
+                        var SuccessPrinted = await SendToPrinter(job, times);
+                        await MarkAsPrinted(orderId, SuccessPrinted, job.Printer.Name ?? job.Printer.IPAddress);
+
+                        if (SuccessPrinted)
+                            await SetPrintedOrderItems(job);
+
+                        /// send to whatsapp
+                    if (job.Printer.IsDefault == true && !string.IsNullOrEmpty(job.PrintData.CustomerPhone))
+                    {
+
+                        string deviceInfo = GetReportSize(job);
+                        var report = GenerateReport(job);
+                        byte[] pdf = report.Render("PDF", deviceInfo);
+                        var SuccessSend = await SendWhatsAppMessage(pdf, [job.PrintData.CustomerPhone], "Order_" + job.PrintData.SerialNo);
+                        await MarkAsSended(orderId, SuccessSend, job.PrintData.CustomerPhone);
+
+                    }
+                    //});
+                    await Task.Delay(100);
+                }
+
+            }
+            catch (Exception ex)
+            {
+                await _printChannel.Writer.WriteAsync((orderId, ++times));
+                logs.Add(new LogEx("PrintOrderAsync", ex + "", DateTime.Now));
+            }
+        }
+        static byte[] imageBytes;
+        private static async Task<bool> SendToPrinter(PrintRecord job,int times)
+        {
+            bool SuccessPrinted = false;
+            if (times > 5)
+            {
+                logs.Add(new LogEx($"PrintOrderAsync", $" Order #{job.PrintData.Id} Failed after 5 attempts", DateTime.Now));
+                FailedPrints.Add(new FailedPrint(job.PrintData.Id, $"Failed From Printer {job.Printer.IPAddress}", DateTime.Now));
+                return false;
+            }
+
+            if (imageBytes == null)
+            {
+                using var http = new HttpClient();
+                imageBytes = await http.GetByteArrayAsync(job.PrintData.LogoUrl);
+            }
+
+          //  await Task.Run(async () =>
+           // {
+
+                string deviceInfo = GetReportSize(job);
+                var report = GenerateReport(job);
+            try
+            {
+                if (job.PrintData.IsSelfOrder != true)
+                {
+                    using (NetworkRDLCPrinter printer = new NetworkRDLCPrinter(job.Printer.IPAddress, int.Parse(job.Printer.Port), deviceInfo))
+                    {
+                        SuccessPrinted = await  printer.Print(report);
+                    }
+                }
+             //   SuccessPrinted = true;
+              //  SavePdfFile(deviceInfo, report);
+            }
+            catch (Exception ex)
+            {
+                await _UnPrintChannel.Writer.WriteAsync((job, times));
+                logs.Add(new LogEx("SendToPrinter", ex + "", DateTime.Now));
+            }
+            //if (!SuccessPrinted)
+            //    return (false, false);
+
+
+            return SuccessPrinted;   
+            // });
+        }
+
+        private static void SavePdfFile(string deviceInfo, LocalReport report)
+        {
+            byte[] pdf = report.Render("PDF", deviceInfo);
+            File.WriteAllBytes($"order_{Guid.NewGuid()}.pdf", pdf);
+        }
+
+        private static string GetReportSize(PrintRecord job)
+        {
+            var pageHieght = job.Printer.IsDefault == true ? 6 : 3;
+            var deviceInfo = @$"
+            <DeviceInfo>
+                <OutputFormat>EMF</OutputFormat>
+                <PageWidth>3.15in</PageWidth>
+                <PageHeight>{pageHieght + (job.PrintData.OrderItems.Count) / 2.5}in</PageHeight>
+                <MarginTop>0.0in</MarginTop>
+                <MarginBottom>0.0in</MarginBottom>
+                <MarginLeft>0.0in</MarginLeft>
+                <MarginRight>0.0in</MarginRight>
+            </DeviceInfo>";
+            return deviceInfo;
+        }
+
+        private static LocalReport GenerateReport(PrintRecord job)
+        {
+            LocalReport report = new LocalReport();
+            if (job.Printer.IsDefault == true)
+            {
+                if (job.PrintData.OrderType == "DineIn")
+                    report.ReportPath = "DineInReceipt.rdlc";
+                else if (job.PrintData.OrderType == "DriveThru")
+                    report.ReportPath = "DriveThruReceipt.rdlc";
+                else
+                    report.ReportPath = "OrderReceipt.rdlc";
+            }
+            else
+            {
+                report.ReportPath = "SubOrderReceipt.rdlc";
+            }
+
+            report.SetParameters(
+            [
+                new ReportParameter("BranchName", job.PrintData.BranchName),
+                new ReportParameter("SerialNo", job.PrintData.SerialNo),
+                new ReportParameter("CustomerName", job.PrintData.CustomerName),
+                new ReportParameter("TotalAmount", job.PrintData.TotalAmount),
+                new ReportParameter("DateCreated", job.PrintData.DateCreated),
+                new ReportParameter("DateTime", job.PrintData.DateTime),
+                new ReportParameter("Car", job.PrintData.Car),
+                new ReportParameter("LogoUrl", Convert.ToBase64String(imageBytes)),
+                new ReportParameter("CustomerPhone", job.PrintData.CustomerPhone),
+                new ReportParameter("DeliveryPartner", job.PrintData.DeliveryPartner),
+                new ReportParameter("Discount", job.PrintData.Discount),
+                new ReportParameter("OrderType", job.PrintData.OrderType),
+                new ReportParameter("SubTotal", job.PrintData.SubTotal),
+                new ReportParameter("Voucher", job.PrintData.Voucher),
+                new ReportParameter("DiningTableName", job.PrintData.DiningTableName),
+                new ReportParameter("ServiceFee", job.PrintData.ServiceFee)
+            ]);
+            report.DataSources.Add(
+                new ReportDataSource("DataSet1", job.PrintData.OrderItems));
+            return report;    
+        }
+
+        private async Task MarkAsPrinted(int orderId, bool SuccessPrinted, string printer)
+        {
+            if (SuccessPrinted)
+                ChangeGridData(dgv1,
+                            "Printed",
+                            orderId.ToString(), printer,
+                            DateTime.Now.ToString(),
+                            Color.LightGreen);
+            else
+                ChangeGridData(dgv1,
+                        "Print Failed",
+                        orderId.ToString(), printer,
+                        DateTime.Now.ToString(),
+                        Color.LightPink);
+
+            await Task.CompletedTask;
+        }
+
+        private async Task MarkAsSended(int orderId, bool SuccessSend,string phone)
+        {
+            if (SuccessSend)
+                ChangeGridData(dgv1, $"WhatsApp Sent", orderId.ToString(),phone, DateTime.Now.ToString(), Color.LightGreen);
+            else
+                ChangeGridData(dgv1, $"WhatsApp Failed", orderId.ToString(),phone, DateTime.Now.ToString(), Color.LightPink);
+
+            await Task.CompletedTask;
+        }
+
+        public async Task Stop()
+        {
+            _cts.Cancel();
+
+            if (Connection != null)
+                await Connection.DisposeAsync();
+        }
+
+        public static async Task<bool> SendWhatsAppMessage(byte[] pdf, string[] numbers,string orderNo)
+        {
+            try
+            {
+                using var form = new MultipartFormDataContent();
+                var stream = new MemoryStream(pdf)
+                {
+                    Position = 0
+                };
+
+                var fileContent = new StreamContent(stream);
+                fileContent.Headers.ContentType =
+                    new System.Net.Http.Headers.MediaTypeHeaderValue("application/pdf");
+
+                form.Add(fileContent, "File", $"{orderNo}.pdf");
+
+                foreach (var number in numbers)
+                    form.Add(new StringContent(number), "Numbers");
+
+                form.Add(new StringContent(orderNo), "Message");
+
+                var responseJson = await HttpHelper.Post($"{Setting.ServerURL}{Setting.WhatsAppSendDocumentAPI}", form, auth.Token);
+
+                return JsonConvert.DeserializeObject<bool>(responseJson);
+            }
+            catch(Exception ex)
+            {
+                Main.logs.Add(new LogEx("SendWhatsAppMessage", ex + "", DateTime.Now));
+                return false;
+            }
+         }
+
+        public static async Task<bool> SetPrintedOrderItems(PrintRecord printRecord)
+        {
+            try
+            {
+                var responseJson = await HttpHelper.Post($"{Setting.ServerURL}{Setting.UpdateOrderPrintingStatusAPI}", printRecord.PrintData, auth.Token);
+                var apiRes = JsonConvert.DeserializeObject<PrintResult>(responseJson);
+                return apiRes?.Header?.Success ?? false;
+            }
+            catch (Exception ex)
+            {
+                Main.logs.Add(new LogEx("SetPrintedOrderItems", ex + "", DateTime.Now));
+                return false;
+            }
+        }
+
+
+        #region delegates
+
+
+        delegate void DataGridViewChange(DataGridView ctrl, string status, string orderId, string printer, string date, Color color);
+        public static void ChangeGridData(DataGridView ctrl, string status, string orderId,string printer, string date, Color color)
+        {
+            try
+            {
+                if (ctrl.InvokeRequired)
+                {
+                    DataGridViewChange del = new DataGridViewChange(ChangeGridData);
+                    ctrl.Invoke(del, ctrl, status, orderId,printer, date, color);
+                }
+                else
+                {
+                    ctrl.Rows.Add(status, orderId,printer, date);
+                    ctrl.Rows[ctrl.Rows.Count - 1].DefaultCellStyle.BackColor = color;
+                    ctrl.FirstDisplayedScrollingRowIndex = ctrl.RowCount - 1;
+                }
+            }
+            catch
+            { }
+        }
+
+
+        delegate void LabelInfo(Label ctrl, string text);
+        public static void ChangeLabelInfo(Label ctrl, string text)
+        {
+            try
+            {
+                if (ctrl.InvokeRequired)
+                {
+                    LabelInfo del = new LabelInfo(ChangeLabelInfo);
+                    ctrl.Invoke(del, ctrl, text);
+                }
+                else
+                {
+                    ctrl.Text = text;
+                }
+            }
+            catch
+            { }
+
+        }
+
+        #endregion
+
+        #region Main
+        private void MOVE_MouseDown(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left)
+            {
+                ReleaseCapture();
+                _ = SendMessage(Handle, WM_NCLBUTTONDOWN, HT_CAPTION, 0);
+            }
+        }
+
+        private void MINIMIZEB_Click(object sender, EventArgs e)
+        {
+            WindowState = FormWindowState.Minimized;
+        }
+
+        private void CLOSEB_Click(object sender, EventArgs e)
+        {
+            Application.Exit();
+            Environment.Exit(1);
+        }
+
+        // [Obsolete]
+        private async void BtnStart_Click(object sender, EventArgs e)
+        {
+            btnStart.Enabled = false;
+            btnPause.Enabled = true;
+
+            connected = false;
+            await InitSignalR();
+        }
+
+
+        public static void GetSavedSettings()
+        {
+            try
+            {
+
+                string[] file = Directory.GetFiles(@"" + $"{Environment.CurrentDirectory}/", "AppSettings.json", SearchOption.TopDirectoryOnly);
+
+                if (file.Length > 0)
+                {
+                    Setting = JsonConvert.DeserializeObject<Setting>(File.ReadAllText(file[0]));
+                }
+                else
+                {
+                    MessageBox.Show("AppSettings.json Not Found");
+                }
+
+            }
+            catch (Exception ex)
+            {
+                logs.Add(new LogEx("GetSavedSettings", ex + "", DateTime.Now));
+                MessageBox.Show(ex + "");
+            }
+        }
+
+
+        #endregion
+
+
+        private void Main_Load(object sender, EventArgs e)
+        {
+            GetSavedSettings();
+
+
+            Login lgn = new Login();
+            lgn.ShowDialog();
+
+            if (!auth.IsAuth)
+            {
+                btnStart.Enabled = false;
+                btnStart.Enabled = false;
+                btnContinue.Enabled = false;
+                btnPause.Enabled = false;
+                btnStop.Enabled = false;
+                //   button1.Enabled = false;
+                //  button2.Enabled = false;
+            }
+
+            //  versionLb.Text = "V"+CurrentVersion;
+            usernameLb.Text = auth.UserName;
+
+            //  MessageBox.Show(String.Join(",", AutoResponse.Keys.Select(p => p.ToString()).ToArray()));
+        }
+
+        private void CONNECTT_Click(object sender, EventArgs e)
+        {
+            Status frmLog = new Status();
+            frmLog.ShowDialog();
+        }
+
+        private void MESSAGET_Click(object sender, EventArgs e)
+        {
+            Log frmLog = new Log();
+            frmLog.ShowDialog();
+        }
+
+        private void FILLPL_Paint(object sender, PaintEventArgs e)
+        {
+
+        }
+
+        private void hopeSwitch1_CheckedChanged(object sender, EventArgs e)
+        {
+
+
+        }
+
+        private async void btnStop_Click(object sender, EventArgs e)
+        {
+            StopPrinting = true;
+            btnStart.Enabled = true;
+            btnStart.Enabled = true;
+            btnPause.Visible = true;
+            btnPause.Enabled = false;
+            btnContinue.Visible = false;
+            connected = false;
+            // Connection.StopAsync();
+
+            await Stop();
+        }
+
+        private void btnContinue_Click(object sender, EventArgs e)
+        {
+            btnPause.Visible = true;
+            btnContinue.Visible = false;
+            PausePrinting = false;
+        }
+
+        private void btnPause_Click(object sender, EventArgs e)
+        {
+            btnContinue.Visible = true;
+            btnPause.Visible = false;
+            PausePrinting = true;
+        }
+
+        private void button1_Click(object sender, EventArgs e)
+        {
+            PrintTest printTest = new PrintTest();
+            printTest.ShowDialog();
+        }
+    }
+}
