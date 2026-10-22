@@ -19,7 +19,7 @@ namespace PrintingAgent
 
         private async void button1_Click(object sender, EventArgs e)
         {
-            await Main._printChannel.Writer.WriteAsync((int.Parse(txt_OrderId.Text),1));
+            await Main._printChannel.Writer.WriteAsync((int.Parse(txt_OrderId.Text),1, false, null));
             Main.ChangeGridData(
             Main.Instance.dgv1,
             "TestOrder",

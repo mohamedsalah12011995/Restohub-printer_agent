@@ -1,8 +1,8 @@
 ﻿using Microsoft.Reporting.WebForms;
+using PrintingAgent.Printing;
 using System;
 using System.Collections.Generic;
 using System.Drawing.Imaging;
-using System.Drawing.Printing;
 using System.Drawing;
 using System.IO;
 using System.Linq;
@@ -14,7 +14,6 @@ namespace PrintingAgent
 {
     public class NetworkRDLCPrinter : IDisposable
     {
-        private int m_currentPageIndex;
         private List<Stream> m_streams;
         private LocalReport m_report;
         private string m_printerIP;
@@ -84,24 +83,29 @@ namespace PrintingAgent
 
         private async Task<bool> SendToNetworkPrinter()
         {
+            var writeStarted = false;
+
+            try
+            {
                 using (TcpClient client = new TcpClient())
                 {
-                if (! await IsPrinterActiveAsync(m_printerIP, m_printerPort))
-                {
-                    Console.WriteLine("❌ Printer offline");
-                    return false;
-                }
+                    if (!await IsPrinterActiveAsync(m_printerIP, m_printerPort))
+                    {
+                        Console.WriteLine("❌ Printer offline");
+                        return false;
+                    }
 
-                client.Connect(m_printerIP, m_printerPort);
-                   // Console.WriteLine($"✅ Connected to printer at {m_printerIP}:{m_printerPort}");
+                    client.Connect(m_printerIP, m_printerPort);
 
                     using (NetworkStream stream = client.GetStream())
                     {
                         // Process each page of the report
                         for (int pageIndex = 0; pageIndex < m_streams.Count; pageIndex++)
                         {
-                            // Convert EMF image to ESC/POS printable format
+                            // Convert EMF image to ESC/POS printable format. A conversion
+                            // failure on a later page happens after earlier bytes were sent.
                             byte[] imageData = ConvertEmfToPrintData(m_streams[pageIndex]);
+                            writeStarted = true;
                             stream.Write(imageData, 0, imageData.Length);
 
                             // Add page feed between pages
@@ -113,6 +117,7 @@ namespace PrintingAgent
 
                         // Send cut command (Full cut: GS V 0)
                         byte[] cutCommand = new byte[] { 0x1D, 0x56, 0x00 };
+                        writeStarted = true;
                         stream.Write(cutCommand, 0, cutCommand.Length);
 
                         stream.Flush();
@@ -120,8 +125,19 @@ namespace PrintingAgent
 
                     client.Close();
                 }
- 
+
                 return true;
+            }
+            catch (PrintOutcomeUnknownException)
+            {
+                throw;
+            }
+            catch (Exception ex) when (writeStarted)
+            {
+                throw new PrintOutcomeUnknownException(
+                    "The printer connection failed after ESC/POS data transmission began; the document may have printed.",
+                    ex);
+            }
         }
 
 
@@ -147,27 +163,11 @@ namespace PrintingAgent
 
         private byte[] ConvertEmfToPrintData(Stream emfStream)
         {
-            // For ESC/POS thermal printers, we need to convert EMF to a printable format
-            // This method uses the PrintDocument approach to render EMF to printer graphics
-
-            using (MemoryStream printStream = new MemoryStream())
-            {
-                // Create a temporary PrintDocument to render the EMF
-                using (PrintDocument pd = new PrintDocument())
-                {
-                    pd.PrinterSettings.PrinterName = "Microsoft Print to PDF"; // Temporary
-                    pd.PrintPage += (sender, e) =>
-                    {
-                        Metafile pageImage = new Metafile(emfStream);
-                        e.Graphics.DrawImage(pageImage, e.MarginBounds);
-                        pageImage.Dispose();
-                    };
-
-                    // Since we can't directly get raw data from PrintDocument,
-                    // we use a different approach - save EMF as bitmap and use ESC/POS image command
-                    return ConvertBitmapToEscPos(emfStream);
-                }
-            }
+            // Convert the rendered EMF page directly to an ESC/POS raster image.
+            // Do not involve a virtual printer driver here: this agent sends bytes
+            // over TCP and must not depend on a locally installed "Microsoft Print
+            // to PDF" (or any other) printer.
+            return ConvertBitmapToEscPos(emfStream);
         }
 
         private byte[] ConvertBitmapToEscPos(Stream emfStream)

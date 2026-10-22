@@ -1,0 +1,27 @@
+# RestoHub print agent - owner-confirmed TEST backend hosts
+#
+# Purpose:
+#   This file is the ONLY place where an environment owner may authorize a
+#   backend host as the dedicated TEST backend for the isolated print-agent
+#   integration test.
+#
+# Why it exists (fail closed):
+#   TestEnvironment/Validate-TestSettings.ps1 will refuse every configuration
+#   whose ServerURL host is not explicitly listed below. An empty/missing
+#   file therefore blocks any test run until the owner confirms, and nothing
+#   can silently fall back to a production/deployed backend.
+#
+# Rules:
+#   - one exact host name per line (lowercase; no scheme, no path, no slash);
+#     the scheme and trailing slash stay in the test AppSettings.json,
+#   - never list a production or deployed host
+#     (production hosts can also be named in the validator's blocklist),
+#   - adding a line here declares: this host serves a dedicated test
+#     database/tenant with dedicated test branch(es) and credentials,
+#   - record the host in TestEnvironment/PrerequisiteChecklist.md (A1) with
+#     the owner's name; do not put secrets anywhere in this repository,
+#   - hosts NOT covering the actual backend machine resolution (e.g., hosts
+#     that resolve inside a VPN/firewall perimeter) remain owner-checked,
+#     the validator only compares exact host-name strings.
+
+# (no hosts are authorized yet - insert the owner-confirmed test host below)

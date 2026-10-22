@@ -23,13 +23,39 @@ namespace PrintingAgent
 
         public static async Task<string> Get(string url, string token = null)
         {
-            var request = new HttpRequestMessage(HttpMethod.Get, url);
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
 
             if (!string.IsNullOrEmpty(token))
                 request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
 
-            var response = await client.SendAsync(request);
+            using var response = await client.SendAsync(request);
             return await response.Content.ReadAsStringAsync();
+        }
+
+        public static async Task<byte[]> GetBytes(string url, string token = null)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+
+            // The shared client defaults to Accept: application/json for API calls.
+            // A logo/CDN endpoint may honor that header and return 406 or JSON. Ask
+            // for any representation and let the caller validate the image bytes.
+            request.Headers.TryAddWithoutValidation("Accept", "*/*");
+
+            if (!string.IsNullOrEmpty(token))
+                request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+
+            using var response = await client.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead);
+
+            if (!response.IsSuccessStatusCode)
+            {
+                var responseContent = await response.Content.ReadAsStringAsync();
+                throw new Exception(
+                    $"HTTP {(int)response.StatusCode} - {response.ReasonPhrase}\n{responseContent}");
+            }
+
+            return await response.Content.ReadAsByteArrayAsync();
         }
 
         public static async Task<string> Post(string url, object body, string token = null)

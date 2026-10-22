@@ -1,0 +1,6 @@
+{
+  "IPAddress": "127.0.0.1",
+  "Port": "19100",
+  "IsDefault": true,
+  "_comment": "Test-only operator-intent file. Copy to the isolated test agent directory as ExpectedPrinter.json. The print agent does NOT read this file; Validate-TestSettings.ps1 uses it to confirm the operator plans to target the loopback mock printer. The REAL printer fields come from the backend GetOrderRDLC payload at print time and must be re-verified live (docs/LiveBackendIntegrationTest.md step L6): every value printed to the mock must be 127.0.0.1:19100. If the test branch also contains other printer rows, audit every row against the test order (PrerequisiteChecklist C1-C7)."
+}

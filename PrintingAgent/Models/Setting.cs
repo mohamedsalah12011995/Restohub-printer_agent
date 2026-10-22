@@ -16,6 +16,17 @@ namespace PrintingAgent
         public string WhatsAppSendMessageAPI;
         public string WhatsAppSendDocumentAPI;
 
+        /// <summary>
+        /// Optional durable print queue directory. Relative paths are resolved
+        /// against the agent's working directory. Defaults to "PrintQueue".
+        /// </summary>
+        public string QueueDirectory;
+
+        /// <summary>
+        /// Optional maximum number of print attempts per printer job. Defaults to 5.
+        /// </summary>
+        public int? MaxPrintAttempts;
+
         public Setting(string signalrURL, string getOrderRecipeAPI, string updateOrderPrintingStatusAPI, 
             string authAPI, string serverURL,string whatsAppSendMessageAPI, string whatsAppSendDocumentAPI)
         {

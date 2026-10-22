@@ -1,7 +1,7 @@
 {
-  "version": 3,
+  "version": 4,
   "targets": {
-    ".NETFramework,Version=v4.8": {
+    "net48": {
       "ESCPOS_NET/3.0.0": {
         "type": "package",
         "dependencies": {
@@ -829,6 +829,25 @@
           }
         }
       },
+      "System.Resources.Extensions/7.0.0": {
+        "type": "package",
+        "dependencies": {
+          "System.Memory": "4.5.5"
+        },
+        "compile": {
+          "lib/net462/System.Resources.Extensions.dll": {
+            "related": ".xml"
+          }
+        },
+        "runtime": {
+          "lib/net462/System.Resources.Extensions.dll": {
+            "related": ".xml"
+          }
+        },
+        "build": {
+          "buildTransitive/net462/System.Resources.Extensions.targets": {}
+        }
+      },
       "System.Runtime/4.3.0": {
         "type": "package",
         "frameworkAssemblies": [
@@ -1101,7 +1120,7 @@
         }
       }
     },
-    ".NETFramework,Version=v4.8/win-x64": {
+    "net48/win-x64": {
       "ESCPOS_NET/3.0.0": {
         "type": "package",
         "dependencies": {
@@ -1897,6 +1916,25 @@
           "lib/net46/System.Numerics.Vectors.dll": {
             "related": ".xml"
           }
+        }
+      },
+      "System.Resources.Extensions/7.0.0": {
+        "type": "package",
+        "dependencies": {
+          "System.Memory": "4.5.5"
+        },
+        "compile": {
+          "lib/net462/System.Resources.Extensions.dll": {
+            "related": ".xml"
+          }
+        },
+        "runtime": {
+          "lib/net462/System.Resources.Extensions.dll": {
+            "related": ".xml"
+          }
+        },
+        "build": {
+          "buildTransitive/net462/System.Resources.Extensions.targets": {}
         }
       },
       "System.Runtime/4.3.0": {
@@ -3296,6 +3334,33 @@
         "version.txt"
       ]
     },
+    "System.Resources.Extensions/7.0.0": {
+      "sha512": "65ufm9ABXvxRkQ//hMcUDrQXbGWkC7z0WWZAvHlQ6Qv+JmrIwHH1lmX8aXlNlXpIrT9KxDpuZPqJTVqqwzMD8Q==",
+      "type": "package",
+      "path": "system.resources.extensions/7.0.0",
+      "files": [
+        ".nupkg.metadata",
+        ".signature.p7s",
+        "Icon.png",
+        "LICENSE.TXT",
+        "THIRD-PARTY-NOTICES.TXT",
+        "buildTransitive/net461/System.Resources.Extensions.targets",
+        "buildTransitive/net462/System.Resources.Extensions.targets",
+        "buildTransitive/net6.0/_._",
+        "buildTransitive/netcoreapp2.0/System.Resources.Extensions.targets",
+        "lib/net462/System.Resources.Extensions.dll",
+        "lib/net462/System.Resources.Extensions.xml",
+        "lib/net6.0/System.Resources.Extensions.dll",
+        "lib/net6.0/System.Resources.Extensions.xml",
+        "lib/net7.0/System.Resources.Extensions.dll",
+        "lib/net7.0/System.Resources.Extensions.xml",
+        "lib/netstandard2.0/System.Resources.Extensions.dll",
+        "lib/netstandard2.0/System.Resources.Extensions.xml",
+        "system.resources.extensions.7.0.0.nupkg.sha512",
+        "system.resources.extensions.nuspec",
+        "useSharedDesignerContext.txt"
+      ]
+    },
     "System.Runtime/4.3.0": {
       "sha512": "JufQi0vPQ0xGnAczR13AUFglDyVYt4Kqnz1AZaiKZ5+GICq0/1MH/mO/eAJHt/mHW1zjKBJd7kV26SrxddAhiw==",
       "type": "package",
@@ -3870,7 +3935,7 @@
     }
   },
   "projectFileDependencyGroups": {
-    ".NETFramework,Version=v4.8": [
+    "net48": [
       "ESCPOS_NET >= 3.0.0",
       "Microsoft.AspNetCore.Http.Features >= 5.0.17",
       "Microsoft.AspNetCore.SignalR.Client >= 7.0.3",
@@ -3880,28 +3945,29 @@
       "PdfiumViewer.Native.x86_64.v8-xfa >= 2018.4.8.256",
       "RDLCPrinter >= 1.2.0",
       "ReaLTaiizor >= 3.7.9.1",
-      "System.IO.Compression >= 4.3.0"
+      "System.IO.Compression >= 4.3.0",
+      "System.Resources.Extensions >= 7.0.0"
     ]
   },
   "packageFolders": {
-    "C:\\Users\\XPRISTO\\.nuget\\packages\\": {},
+    "C:\\Users\\Mohamed Salah\\.nuget\\packages\\": {},
     "C:\\Program Files (x86)\\Microsoft Visual Studio\\Shared\\NuGetPackages": {}
   },
   "project": {
     "version": "1.0.0",
     "restore": {
-      "projectUniqueName": "D:\\Ryyan-Projects\\PrintingAgent\\PrintingAgent\\PrintingAgent.csproj",
+      "projectUniqueName": "D:\\Work\\Smartmatech\\RestoHub\\Restohub-printer_agent\\PrintingAgent\\PrintingAgent.csproj",
       "projectName": "PrintingAgent",
-      "projectPath": "D:\\Ryyan-Projects\\PrintingAgent\\PrintingAgent\\PrintingAgent.csproj",
-      "packagesPath": "C:\\Users\\XPRISTO\\.nuget\\packages\\",
-      "outputPath": "D:\\Ryyan-Projects\\PrintingAgent\\PrintingAgent\\obj\\",
+      "projectPath": "D:\\Work\\Smartmatech\\RestoHub\\Restohub-printer_agent\\PrintingAgent\\PrintingAgent.csproj",
+      "packagesPath": "C:\\Users\\Mohamed Salah\\.nuget\\packages\\",
+      "outputPath": "D:\\Work\\Smartmatech\\RestoHub\\Restohub-printer_agent\\PrintingAgent\\obj\\",
       "projectStyle": "PackageReference",
       "crossTargeting": true,
       "fallbackFolders": [
         "C:\\Program Files (x86)\\Microsoft Visual Studio\\Shared\\NuGetPackages"
       ],
       "configFilePaths": [
-        "C:\\Users\\XPRISTO\\AppData\\Roaming\\NuGet\\NuGet.Config",
+        "C:\\Users\\Mohamed Salah\\AppData\\Roaming\\NuGet\\NuGet.Config",
         "C:\\Program Files (x86)\\NuGet\\Config\\Microsoft.VisualStudio.FallbackLocation.config",
         "C:\\Program Files (x86)\\NuGet\\Config\\Microsoft.VisualStudio.Offline.config"
       ],
@@ -3910,10 +3976,12 @@
       ],
       "sources": {
         "C:\\Program Files (x86)\\Microsoft SDKs\\NuGetPackages\\": {},
+        "C:\\Program Files\\dotnet\\library-packs": {},
         "https://api.nuget.org/v3/index.json": {}
       },
       "frameworks": {
         "net48": {
+          "framework": "net48",
           "targetAlias": "net48",
           "projectReferences": {}
         }
@@ -3928,10 +3996,11 @@
         "auditLevel": "low",
         "auditMode": "direct"
       },
-      "SdkAnalysisLevel": "9.0.200"
+      "SdkAnalysisLevel": "10.0.400"
     },
     "frameworks": {
       "net48": {
+        "framework": "net48",
         "targetAlias": "net48",
         "dependencies": {
           "ESCPOS_NET": {
@@ -3973,9 +4042,13 @@
           "System.IO.Compression": {
             "target": "Package",
             "version": "[4.3.0, )"
+          },
+          "System.Resources.Extensions": {
+            "target": "Package",
+            "version": "[7.0.0, )"
           }
         },
-        "runtimeIdentifierGraphPath": "C:\\Program Files\\dotnet\\sdk\\9.0.202\\RuntimeIdentifierGraph.json"
+        "runtimeIdentifierGraphPath": "C:\\Program Files\\dotnet\\sdk\\10.0.400\\RuntimeIdentifierGraph.json"
       }
     },
     "runtimes": {
@@ -3992,8 +4065,8 @@
       "message": "Microsoft.ReportingServices.ReportViewerControl.WebForms 150.1652.0 depends on Microsoft.SqlServer.Types (>= 14.0.0) but Microsoft.SqlServer.Types 14.0.0 was not found. Microsoft.SqlServer.Types 14.0.314.76 was resolved instead.",
       "libraryId": "Microsoft.SqlServer.Types",
       "targetGraphs": [
-        ".NETFramework,Version=v4.8",
-        ".NETFramework,Version=v4.8/win-x64"
+        "net48",
+        "net48/win-x64"
       ]
     }
   ]

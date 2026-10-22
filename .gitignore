@@ -3,3 +3,20 @@
 ################################################################################
 
 /.vs
+/PrintingAgent.Tests/bin/
+/PrintingAgent.Tests/obj/
+/PrintingAgent.MockPrinter/bin/
+/PrintingAgent.MockPrinter/obj/
+/TestResults/
+/MockPrinterCaptures/
+/TestEnvironment/MockPrinterCaptures/
+/TestEnvironment/PrintQueue/
+PrintQueue/
+
+# RestoHub agent local credential/config files (never commit these):
+# - AppAuth.json  credentials/tokens in plaintext, written by the login dialog at runtime.
+# - AppSettings.json runtime configuration; must come from TestEnvironment templates only.
+# Files already tracked in git (e.g., bin/Debug copies) stay tracked until the
+# owner untracks them: see docs/CredentialFileRisk.md.
+AppAuth.json
+AppSettings.json

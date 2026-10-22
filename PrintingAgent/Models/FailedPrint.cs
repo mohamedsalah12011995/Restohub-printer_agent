@@ -11,9 +11,21 @@ namespace PrintingAgent
         public int orderId;
         public string message;
         public DateTime time;
+        public string documentKey;
+        public bool ambiguous;
+
         public FailedPrint(int OrderId, string Message, DateTime Time)
+            : this(OrderId, Message, Time, null, false)
         {
-            message = Message; time = Time; orderId = OrderId;
+        }
+
+        public FailedPrint(int OrderId, string Message, DateTime Time, string DocumentKey, bool Ambiguous)
+        {
+            message = Message;
+            time = Time;
+            orderId = OrderId;
+            documentKey = DocumentKey;
+            ambiguous = Ambiguous;
         }
     }
 }

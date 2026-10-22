@@ -1,9 +1,11 @@
 ﻿using System;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows.Forms;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using System.Collections.Generic;
 using System.Data;
@@ -13,6 +15,7 @@ using System.Threading.Tasks;
 using System.Net.Sockets;
 using System.Text;
 using PrintingAgent.Models;
+using PrintingAgent.Printing;
 using System.Threading.Channels;
 using Microsoft.Reporting.WebForms;
 using PdfiumViewer;
@@ -78,139 +81,291 @@ namespace PrintingAgent
         {
             try
             {
+                AddLog("SignalR", "Connecting to the backend hub.");
+
                 Connection = new HubConnectionBuilder()
                     .WithUrl(Setting.ServerURL + Setting.SignalrURL)
                     .WithAutomaticReconnect()
                     .AddJsonProtocol()
+                    .ConfigureLogging(logging =>
+                    {
+                        logging.SetMinimumLevel(LogLevel.Warning);
+                        logging.AddProvider(new SignalRLoggerProvider(
+                            (level, category, message) =>
+                                AddLog("SignalR", $"{level} {category}: {message}")));
+                    })
                     .Build();
 
-                Connection.On<int>("Print", orderId =>
-                {
-                    this.Invoke(async () =>
-                    {
-                        //  Orders.Enqueue(orderId);
-                        await _printChannel.Writer.WriteAsync((orderId,1));
-                        ChangeGridData(
-                            dgv1,
-                            "NewOrder",
-                            orderId.ToString(),"",
-                            DateTime.Now.ToString(),
-                            Color.LightBlue);
-                    });
-                });
+                // The backend sends the order id plus an optional OrderRDLC payload.
+                // The payload is deliberately ignored here: the durable queue fetches
+                // the canonical payload from GetOrderRDLC before accepting the job.
+                PrintEventContract.Register(Connection, HandlePrintNotification);
 
                 Connection.On<string>("Register", res =>
                 {
-                    this.Invoke(() =>
+                    try
                     {
-                        ChangeLabelInfo(statusLb, res);
-                        status.Add(new LogEx("Register", res, DateTime.Now));
-                    });
+                        AddLog("SignalR", $"Backend registration message: {res}.");
+                        this.Invoke(() =>
+                        {
+                            ChangeLabelInfo(statusLb, res);
+                            lock (status)
+                                status.Add(new LogEx("Register", res, DateTime.Now));
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        AddLog("SignalR", $"Could not display registration message: {ex.GetType().Name}: {ex.Message}");
+                    }
                 });
 
                 Connection.Reconnected += async (id) =>
                 {
-                    var res = await Connection.InvokeAsync<string>(
-                        "Register",
-                        auth.BranchPrintingCode);
+                    AddLog("SignalR", $"Connection re-established; re-registering the agent (connection {id ?? "unknown"}).");
 
-                    this.Invoke(() =>
+                    try
                     {
-                        ChangeLabelInfo(statusLb, "Reconnect - " + res);
-                        status.Add(new LogEx("Reconnect", res, DateTime.Now));
-                    });
+                        var res = await Connection.InvokeAsync<string>(
+                            "Register",
+                            auth.BranchPrintingCode);
+
+                        AddLog("SignalR", $"Agent re-registered: {res}.");
+                        this.Invoke(() =>
+                        {
+                            ChangeLabelInfo(statusLb, "Reconnect - " + res);
+                            lock (status)
+                                status.Add(new LogEx("Reconnect", res, DateTime.Now));
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        AddLog("SignalR", $"Reconnect registration failed: {ex.GetType().Name}: {ex.Message}");
+                    }
                 };
 
                 Connection.Reconnecting += error =>
                 {
-                    this.Invoke(() =>
+                    AddLog("SignalR", $"Connection lost; reconnecting. {error?.GetType().Name}: {error?.Message}");
+                    try
                     {
-                        ChangeLabelInfo(statusLb, "Reconnecting...");
-                    });
+                        this.Invoke(() =>
+                        {
+                            ChangeLabelInfo(statusLb, "Reconnecting...");
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        AddLog("SignalR", $"Could not update reconnect status: {ex.GetType().Name}: {ex.Message}");
+                    }
 
                     return Task.CompletedTask;
                 };
 
                 Connection.Closed += error =>
                 {
-                    this.Invoke(() =>
+                    AddLog(
+                        "SignalR",
+                        error == null
+                            ? "Connection closed."
+                            : $"Connection closed: {error.GetType().Name}: {error.Message}");
+
+                    try
                     {
-                        ChangeLabelInfo(statusLb, "Connection Closed");
-                    });
+                        this.Invoke(() =>
+                        {
+                            ChangeLabelInfo(statusLb, "Connection Closed");
+                            connected = false;
+                            btnStart.Enabled = true;
+                        });
+                    }
+                    catch (Exception ex)
+                    {
+                        AddLog("SignalR", $"Could not update closed status: {ex.GetType().Name}: {ex.Message}");
+                    }
 
                     return Task.CompletedTask;
                 };
 
                 await Connection.StartAsync();
+                AddLog("SignalR", "Connection established; registering the agent.");
 
                 var reg = await Connection.InvokeAsync<string>(
                     "Register",
                     auth.BranchPrintingCode);
 
+                AddLog("SignalR", $"Agent registered: {reg}.");
                 ChangeLabelInfo(statusLb, reg);
 
-                status.Add(new LogEx("Register", reg, DateTime.Now));
+                lock (status)
+                    status.Add(new LogEx("Register", reg, DateTime.Now));
 
                 connected = true;
-                await StartPrintingWorker();
-                await StartUnPrintingWorker();
+                EnsureOrderIntakeWorker();
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.Message);
+                connected = false;
+                AddLog("InitSignalR", ex.ToString());
+                AddLog("SignalR", $"Connection failed: {ex.GetType().Name}: {ex.Message}");
+                ChangeLabelInfo(statusLb, "Connection failed: " + ex.Message);
+
+                if (!IsDisposed)
+                {
+                    btnStart.Enabled = true;
+                    btnPause.Enabled = false;
+                }
             }
 
         }
         #endregion
 
-        public static readonly Channel<(int orderId,int times)> _printChannel = Channel.CreateUnbounded<(int,int)>();
-       // public static readonly HashSet<int> _FailedPrintOrders = [];
-        public static readonly Channel<(PrintRecord order,int times)> _UnPrintChannel = Channel.CreateUnbounded<(PrintRecord, int)>();
-
-        private readonly CancellationTokenSource _cts = new();
-
-        //  public bool PausePrinting { get; set; }
-        async Task StartPrintingWorker()
+        private void HandlePrintNotification(int orderId, object inlinePayload)
         {
-            while (await _printChannel.Reader.WaitToReadAsync(_cts.Token))
-            {
-                while (_printChannel.Reader.TryRead(out var order))
-                {
-                    while (PausePrinting)
-                        await Task.Delay(1000);
-
-                    await PrintOrderAsync(order.orderId,order.times);
-                    await Task.Delay(3000);
-                }
-            }
-        }
-
-        async Task StartUnPrintingWorker()
-        {
-            while (await _UnPrintChannel.Reader.WaitToReadAsync(_cts.Token))
-            {
-                while (_UnPrintChannel.Reader.TryRead(out var order))
-                {
-                    while (PausePrinting)
-                        await Task.Delay(1000);
-
-                    ChangeGridData(dgv1,$"Retry Printing {order.times}",order.order.PrintData.Id.ToString(),order.order.Printer.Name?? order.order.Printer.IPAddress, DateTime.Now.ToString(),Color.LightBlue);
-                    await SendToPrinter(order.order, order.times);
-                    await Task.Delay(3000);
-                }
-            }
-        }
-
-        private async Task PrintOrderAsync(int orderId,int times)
-        {
-            if(times > 5)
-            {
-                logs.Add(new LogEx($"PrintOrderAsync", $" Order #{orderId} Failed after 5 attempts", DateTime.Now));
-                FailedPrints.Add(new FailedPrint( orderId,"Failed Get From Api",DateTime.Now));
-                return;
-            }
             try
             {
+                if (!PrintEventIntake.TryEnqueue(_printChannel.Writer, orderId, out var error))
+                {
+                    AddLog("SignalR", $"Print event rejected: {error}.");
+                    return;
+                }
+
+                // The inline payload is intentionally ignored. Only the canonical
+                // GetOrderRDLC payload is allowed into the durable queue.
+                AddLog(
+                    "SignalR",
+                    $"Print event received for order #{orderId}; queued for canonical payload retrieval. " +
+                    "Inline payload was ignored.");
+
+                ChangeGridData(
+                    dgv1,
+                    "NewOrder",
+                    orderId.ToString(), "",
+                    DateTime.Now.ToString(),
+                    Color.LightBlue);
+            }
+            catch (Exception ex)
+            {
+                AddLog(
+                    "SignalR",
+                    $"Print event for order #{orderId} failed before intake: {ex.GetType().Name}: {ex.Message}");
+            }
+        }
+
+        public static readonly Channel<(int orderId, int times, bool retryFailedOnly, string documentKey)> _printChannel =
+            Channel.CreateUnbounded<(int orderId, int times, bool retryFailedOnly, string documentKey)>();
+
+        private static readonly CancellationTokenSource _lifetimeCts = new CancellationTokenSource();
+
+        private static PrintJobStore _printJobStore;
+        private static PrintJobCoordinator _printJobCoordinator;
+        private static QueueDirectoryLock _queueDirectoryLock;
+        private static bool _intakeWorkerStarted;
+
+        // 1x1 transparent PNG. Used when a receipt has no logo URL or its logo cannot
+        // be downloaded, so the order can still be persisted and rendered offline.
+        private static readonly byte[] PlaceholderLogo = Convert.FromBase64String(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=");
+
+        private void EnsureOrderIntakeWorker()
+        {
+            if (_intakeWorkerStarted)
+                return;
+
+            _intakeWorkerStarted = true;
+            _ = Task.Run(StartPrintingWorker);
+        }
+
+        async Task StartPrintingWorker()
+        {
+            try
+            {
+                while (await _printChannel.Reader.WaitToReadAsync(_lifetimeCts.Token))
+                {
+                    while (_printChannel.Reader.TryRead(out var order))
+                    {
+                        while (PausePrinting)
+                            await Task.Delay(1000, _lifetimeCts.Token);
+
+                        await PrintOrderAsync(order.orderId, order.times, order.retryFailedOnly, order.documentKey);
+                        await Task.Delay(3000, _lifetimeCts.Token);
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // Agent is shutting down.
+            }
+            catch (Exception ex)
+            {
+                _intakeWorkerStarted = false;
+                AddLog("PrintingWorker", ex.ToString());
+            }
+        }
+
+        private async Task PrintOrderAsync(
+            int orderId,
+            int times,
+            bool retryFailedOnly,
+            string documentKey)
+        {
+            if (_printJobStore == null)
+            {
+                AddLog("PrintOrderAsync", $"Order #{orderId} was not accepted because the durable print queue is unavailable.");
+                AddFailedPrint(orderId, "Durable print queue unavailable.", documentKey, false);
+                return;
+            }
+
+            if (retryFailedOnly)
+            {
+                try
+                {
+                    if (!_printJobStore.RetryFailedDocument(orderId, documentKey, DateTime.UtcNow))
+                    {
+                        AddFailedPrint(
+                            orderId,
+                            "Could not retry: the document is already printed, already active, or no longer failed. " +
+                            "No successful document was reprinted.",
+                            documentKey,
+                            false);
+                        return;
+                    }
+
+                    _printJobCoordinator?.Notify();
+                    ChangeGridData(
+                        dgv1,
+                        "Retry Queued",
+                        orderId.ToString(),
+                        string.IsNullOrWhiteSpace(documentKey) ? "persisted document" : documentKey,
+                        DateTime.Now.ToString(),
+                        Color.Goldenrod);
+                    AddLog("PrintOrderAsync", $"Order #{orderId} was queued for explicit retry from its persisted payload.");
+                }
+                catch (Exception ex)
+                {
+                    AddLog("PrintOrderAsync", $"Explicit retry for order #{orderId} failed: {ex}");
+                    AddFailedPrint(
+                        orderId,
+                        "The saved document could not be queued for retry: " + ex.Message,
+                        documentKey,
+                        false);
+                }
+
+                return;
+            }
+
+            if (times > 5)
+            {
+                AddLog("PrintOrderAsync", $"Order #{orderId} failed after 5 attempts to obtain its print payload.");
+                AddFailedPrint(orderId, "Failed to obtain print payload from API.", documentKey, false);
+                return;
+            }
+
+            try
+            {
+                AddLog(
+                    "Intake",
+                    $"Order #{orderId}: fetching the canonical payload (attempt {times} of 6).");
+
                 var url =
                     $"{Setting.ServerURL}{Setting.GetOrderRecipeAPI}/{orderId}";
 
@@ -222,107 +377,179 @@ namespace PrintingAgent
 
                 if (apiRes?.Header?.Success != true)
                 {
-                    logs.Add(new LogEx("PrintOrderAsync", apiRes?.Header?.Message, DateTime.Now));
-                    await _printChannel.Writer.WriteAsync((orderId, ++times));
+                    AddLog("PrintOrderAsync", apiRes?.Header?.Message ?? $"Order #{orderId} payload request was not successful.");
+                    AddLog(
+                        "Intake",
+                        $"Order #{orderId}: payload request failed; scheduling intake attempt {times + 1} of 6.");
+                    await _printChannel.Writer.WriteAsync((orderId, times + 1, false, null));
                     return;
                 }
 
-                foreach (var job in apiRes.Data)
+                AddLog("Intake", $"Order #{orderId}: canonical payload retrieved.");
+
+                var records = new List<PrintRecord>();
+
+                if (apiRes.Data != null)
                 {
-                    //await Task.Run(async () =>
-                    //{
-                        if (job.Printer.IsDefault != true)
-                            job.PrintData.OrderItems = job.PrintData.OrderItems.Where(x => x.IsPrinted == false).ToList();
-
-                        var SuccessPrinted = await SendToPrinter(job, times);
-                        await MarkAsPrinted(orderId, SuccessPrinted, job.Printer.Name ?? job.Printer.IPAddress);
-
-                        if (SuccessPrinted)
-                            await SetPrintedOrderItems(job);
-
-                        /// send to whatsapp
-                    if (job.Printer.IsDefault == true && !string.IsNullOrEmpty(job.PrintData.CustomerPhone))
+                    foreach (var job in apiRes.Data)
                     {
+                        if (job?.PrintData == null || job.Printer == null)
+                        {
+                            AddLog("PrintOrderAsync", $"Order #{orderId} contained an incomplete print record; it was skipped.");
+                            continue;
+                        }
 
-                        string deviceInfo = GetReportSize(job);
-                        var report = GenerateReport(job);
-                        byte[] pdf = report.Render("PDF", deviceInfo);
-                        var SuccessSend = await SendWhatsAppMessage(pdf, [job.PrintData.CustomerPhone], "Order_" + job.PrintData.SerialNo);
-                        await MarkAsSended(orderId, SuccessSend, job.PrintData.CustomerPhone);
+                        if (job.PrintData.IsSelfOrder == true)
+                        {
+                            AddLog("PrintOrderAsync", $"Order #{orderId} is a self-order; this agent skips it, matching the existing behavior.");
+                            continue;
+                        }
 
+                        job.PrintData.OrderItems = job.PrintData.OrderItems ?? new List<OrderItemRDLC>();
+
+                        if (job.Printer.IsDefault != true)
+                        {
+                            job.PrintData.OrderItems = job.PrintData.OrderItems
+                                .Where(item => item.IsPrinted == false)
+                                .ToList();
+
+                            if (job.PrintData.OrderItems.Count == 0)
+                                continue;
+                        }
+
+                        records.Add(job);
                     }
-                    //});
-                    await Task.Delay(100);
                 }
 
+                if (records.Count == 0)
+                {
+                    AddLog("PrintOrderAsync", $"Order #{orderId} did not produce any printer job.");
+                    AddLog("Intake", $"Order #{orderId}: payload contained no printable document; no job was accepted.");
+                    return;
+                }
+
+                AddLog("Intake", $"Order #{orderId}: payload contains {records.Count} printable document(s).");
+
+                var logoBytes = PlaceholderLogo;
+                var logoUrl = records
+                    .Select(job => job.PrintData.LogoUrl)
+                    .FirstOrDefault(value => !string.IsNullOrWhiteSpace(value));
+
+                if (!string.IsNullOrWhiteSpace(logoUrl))
+                {
+                    try
+                    {
+                        var downloadedLogo = await HttpHelper.GetBytes(ResolveLogoUrl(logoUrl));
+                        if (!IsUsableLogo(downloadedLogo))
+                            throw new InvalidDataException("The logo response was empty or was not a supported image.");
+
+                        logoBytes = downloadedLogo;
+                    }
+                    catch (Exception ex)
+                    {
+                        // The order is more important than its decorative logo. Queue it
+                        // with a valid transparent image so a logo/CDN outage cannot
+                        // discard a paid order or make the RDLC renderer fail.
+                        logoBytes = PlaceholderLogo;
+                        AddLog(
+                            "PrintOrderAsync",
+                            $"Order #{orderId} was queued without its logo because '{logoUrl}' could not be downloaded " +
+                            $"({ex.GetType().Name}).");
+                    }
+                }
+
+                var persistedJob = _printJobStore.Accept(
+                    orderId,
+                    records,
+                    logoBytes,
+                    auth.BranchPrintingCode,
+                    DateTime.UtcNow);
+
+                if (persistedJob == null)
+                {
+                    AddLog(
+                        "Intake",
+                        $"Order #{orderId}: the durable queue rejected the job (active duplicate or unavailable).");
+                    return;
+                }
+
+                _printJobCoordinator?.Notify();
+
+                ChangeGridData(
+                    dgv1,
+                    "Queued",
+                    orderId.ToString(),
+                    string.Join(", ", records.Select(job => job.Printer.Name ?? job.Printer.IPAddress)),
+                    DateTime.Now.ToString(),
+                    Color.LightBlue);
+
+                AddLog("PrintOrderAsync", $"Order #{orderId} accepted and persisted for {records.Count} printer job(s).");
             }
             catch (Exception ex)
             {
-                await _printChannel.Writer.WriteAsync((orderId, ++times));
-                logs.Add(new LogEx("PrintOrderAsync", ex + "", DateTime.Now));
+                // Do not log the response body or exception ToString here: HTTP
+                // failures can contain order data. The type and retry stage are
+                // sufficient to make the failure observable without leaking it.
+                AddLog("PrintOrderAsync", $"Order #{orderId} intake failed: {ex.GetType().Name}.");
+                AddLog(
+                    "Intake",
+                    $"Order #{orderId}: intake attempt {times} failed ({ex.GetType().Name}); " +
+                    $"scheduling attempt {times + 1} of 6.");
+                await _printChannel.Writer.WriteAsync((orderId, times + 1, false, null));
             }
         }
-        static byte[] imageBytes;
-        private static async Task<bool> SendToPrinter(PrintRecord job,int times)
+
+        public static async Task<bool> SendToPrinter(PrintRecord job, byte[] logoBytes)
         {
-            bool SuccessPrinted = false;
-            if (times > 5)
-            {
-                logs.Add(new LogEx($"PrintOrderAsync", $" Order #{job.PrintData.Id} Failed after 5 attempts", DateTime.Now));
-                FailedPrints.Add(new FailedPrint(job.PrintData.Id, $"Failed From Printer {job.Printer.IPAddress}", DateTime.Now));
-                return false;
-            }
+            if (job?.PrintData == null || job.Printer == null)
+                throw new InvalidOperationException("Print job is missing order data or printer configuration.");
 
-            if (imageBytes == null)
-            {
-                using var http = new HttpClient();
-                imageBytes = await http.GetByteArrayAsync(job.PrintData.LogoUrl);
-            }
+            if (string.IsNullOrWhiteSpace(job.Printer.IPAddress))
+                throw new InvalidOperationException("Printer IP address is not configured.");
 
-          //  await Task.Run(async () =>
-           // {
+            if (!int.TryParse(job.Printer.Port, out var port) || port <= 0 || port > 65535)
+                port = 9100;
 
-                string deviceInfo = GetReportSize(job);
-                var report = GenerateReport(job);
+            var deviceInfo = GetReportSize(job);
+            LocalReport report = null;
+            NetworkRDLCPrinter printer = null;
+
             try
             {
-                if (job.PrintData.IsSelfOrder != true)
-                {
-                    using (NetworkRDLCPrinter printer = new NetworkRDLCPrinter(job.Printer.IPAddress, int.Parse(job.Printer.Port), deviceInfo))
-                    {
-                        SuccessPrinted = await  printer.Print(report);
-                    }
-                }
-             //   SuccessPrinted = true;
-              //  SavePdfFile(deviceInfo, report);
+                report = GenerateReport(job, logoBytes);
+                printer = new NetworkRDLCPrinter(job.Printer.IPAddress, port, deviceInfo);
+                return await printer.Print(report);
             }
-            catch (Exception ex)
+            finally
             {
-                await _UnPrintChannel.Writer.WriteAsync((job, times));
-                logs.Add(new LogEx("SendToPrinter", ex + "", DateTime.Now));
+                // Disposal happens after the report was sent. A cleanup error must not
+                // turn a successful physical print into a retryable failure. If report
+                // generation failed, NetworkRDLCPrinter never took ownership of it.
+                try
+                {
+                    if (printer != null)
+                        printer.Dispose();
+                    else
+                        report?.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    AddLog("SendToPrinter", "Printer cleanup failed after the print attempt: " + ex);
+                }
             }
-            //if (!SuccessPrinted)
-            //    return (false, false);
-
-
-            return SuccessPrinted;   
-            // });
         }
 
-        private static void SavePdfFile(string deviceInfo, LocalReport report)
+        public static string GetReportSize(PrintRecord job)
         {
-            byte[] pdf = report.Render("PDF", deviceInfo);
-            File.WriteAllBytes($"order_{Guid.NewGuid()}.pdf", pdf);
-        }
-
-        private static string GetReportSize(PrintRecord job)
-        {
-            var pageHieght = job.Printer.IsDefault == true ? 6 : 3;
+            var pageHieght = job.Printer?.IsDefault == true ? 6 : 3;
+            var itemCount = job.PrintData?.OrderItems?.Count ?? 0;
+            var pageHeight = (pageHieght + itemCount / 2.5)
+                .ToString("0.##", CultureInfo.InvariantCulture);
             var deviceInfo = @$"
             <DeviceInfo>
                 <OutputFormat>EMF</OutputFormat>
                 <PageWidth>3.15in</PageWidth>
-                <PageHeight>{pageHieght + (job.PrintData.OrderItems.Count) / 2.5}in</PageHeight>
+                <PageHeight>{pageHeight}in</PageHeight>
                 <MarginTop>0.0in</MarginTop>
                 <MarginBottom>0.0in</MarginBottom>
                 <MarginLeft>0.0in</MarginLeft>
@@ -331,81 +558,129 @@ namespace PrintingAgent
             return deviceInfo;
         }
 
-        private static LocalReport GenerateReport(PrintRecord job)
+        public static LocalReport GenerateReport(PrintRecord job, byte[] logoBytes)
         {
             LocalReport report = new LocalReport();
-            if (job.Printer.IsDefault == true)
+            try
             {
-                if (job.PrintData.OrderType == "DineIn")
-                    report.ReportPath = "DineInReceipt.rdlc";
-                else if (job.PrintData.OrderType == "DriveThru")
-                    report.ReportPath = "DriveThruReceipt.rdlc";
+                if (job.Printer.IsDefault == true)
+                {
+                    if (job.PrintData.OrderType == "DineIn")
+                        report.ReportPath = "DineInReceipt.rdlc";
+                    else if (job.PrintData.OrderType == "DriveThru")
+                        report.ReportPath = "DriveThruReceipt.rdlc";
+                    else
+                        report.ReportPath = "OrderReceipt.rdlc";
+                }
                 else
-                    report.ReportPath = "OrderReceipt.rdlc";
+                {
+                    report.ReportPath = "SubOrderReceipt.rdlc";
+                }
+
+                report.SetParameters(
+                [
+                    new ReportParameter("BranchName", job.PrintData.BranchName),
+                    new ReportParameter("SerialNo", job.PrintData.SerialNo),
+                    new ReportParameter("CustomerName", job.PrintData.CustomerName),
+                    new ReportParameter("TotalAmount", job.PrintData.TotalAmount),
+                    new ReportParameter("DateCreated", job.PrintData.DateCreated),
+                    new ReportParameter("DateTime", job.PrintData.DateTime),
+                    new ReportParameter("Car", job.PrintData.Car),
+                    new ReportParameter("LogoUrl", Convert.ToBase64String(logoBytes ?? Array.Empty<byte>())),
+                    new ReportParameter("CustomerPhone", job.PrintData.CustomerPhone),
+                    new ReportParameter("DeliveryPartner", job.PrintData.DeliveryPartner),
+                    new ReportParameter("Discount", job.PrintData.Discount),
+                    new ReportParameter("OrderType", job.PrintData.OrderType),
+                    new ReportParameter("SubTotal", job.PrintData.SubTotal),
+                    new ReportParameter("Voucher", job.PrintData.Voucher),
+                    new ReportParameter("DiningTableName", job.PrintData.DiningTableName),
+                    new ReportParameter("ServiceFee", job.PrintData.ServiceFee)
+                ]);
+                report.DataSources.Add(
+                    new ReportDataSource("DataSet1", job.PrintData.OrderItems ?? new List<OrderItemRDLC>()));
+                return report;
             }
-            else
+            catch
             {
-                report.ReportPath = "SubOrderReceipt.rdlc";
+                // NetworkRDLCPrinter takes ownership after this method returns. If
+                // report setup fails, nobody else can release it.
+                try
+                {
+                    report.Dispose();
+                }
+                catch
+                {
+                }
+
+                throw;
             }
-
-            report.SetParameters(
-            [
-                new ReportParameter("BranchName", job.PrintData.BranchName),
-                new ReportParameter("SerialNo", job.PrintData.SerialNo),
-                new ReportParameter("CustomerName", job.PrintData.CustomerName),
-                new ReportParameter("TotalAmount", job.PrintData.TotalAmount),
-                new ReportParameter("DateCreated", job.PrintData.DateCreated),
-                new ReportParameter("DateTime", job.PrintData.DateTime),
-                new ReportParameter("Car", job.PrintData.Car),
-                new ReportParameter("LogoUrl", Convert.ToBase64String(imageBytes)),
-                new ReportParameter("CustomerPhone", job.PrintData.CustomerPhone),
-                new ReportParameter("DeliveryPartner", job.PrintData.DeliveryPartner),
-                new ReportParameter("Discount", job.PrintData.Discount),
-                new ReportParameter("OrderType", job.PrintData.OrderType),
-                new ReportParameter("SubTotal", job.PrintData.SubTotal),
-                new ReportParameter("Voucher", job.PrintData.Voucher),
-                new ReportParameter("DiningTableName", job.PrintData.DiningTableName),
-                new ReportParameter("ServiceFee", job.PrintData.ServiceFee)
-            ]);
-            report.DataSources.Add(
-                new ReportDataSource("DataSet1", job.PrintData.OrderItems));
-            return report;    
         }
 
-        private async Task MarkAsPrinted(int orderId, bool SuccessPrinted, string printer)
-        {
-            if (SuccessPrinted)
-                ChangeGridData(dgv1,
-                            "Printed",
-                            orderId.ToString(), printer,
-                            DateTime.Now.ToString(),
-                            Color.LightGreen);
-            else
-                ChangeGridData(dgv1,
-                        "Print Failed",
-                        orderId.ToString(), printer,
-                        DateTime.Now.ToString(),
-                        Color.LightPink);
-
-            await Task.CompletedTask;
-        }
-
-        private async Task MarkAsSended(int orderId, bool SuccessSend,string phone)
+        public static async Task MarkAsSended(int orderId, bool SuccessSend,string phone)
         {
             if (SuccessSend)
-                ChangeGridData(dgv1, $"WhatsApp Sent", orderId.ToString(),phone, DateTime.Now.ToString(), Color.LightGreen);
+                ChangeGridData(Main.Instance.dgv1, $"WhatsApp Sent", orderId.ToString(),phone, DateTime.Now.ToString(), Color.LightGreen);
             else
-                ChangeGridData(dgv1, $"WhatsApp Failed", orderId.ToString(),phone, DateTime.Now.ToString(), Color.LightPink);
+                ChangeGridData(Main.Instance.dgv1, $"WhatsApp Failed", orderId.ToString(),phone, DateTime.Now.ToString(), Color.LightPink);
 
             await Task.CompletedTask;
         }
 
         public async Task Stop()
         {
-            _cts.Cancel();
-
             if (Connection != null)
                 await Connection.DisposeAsync();
+        }
+
+        public static void AddLog(string function, string message)
+        {
+            lock (logs)
+            {
+                logs.Add(new LogEx(function, message, DateTime.Now));
+            }
+        }
+
+        public static void AddFailedPrint(int orderId, string message)
+        {
+            AddFailedPrint(orderId, message, null, false);
+        }
+
+        public static void AddFailedPrint(int orderId, string message, string documentKey, bool ambiguous)
+        {
+            lock (FailedPrints)
+            {
+                FailedPrints.Add(new FailedPrint(orderId, message, DateTime.Now, documentKey, ambiguous));
+            }
+        }
+
+        /// <summary>
+        /// Resolves an ambiguous print as already printed without sending any bytes.
+        /// The normal status-sync path then updates the backend.
+        /// </summary>
+        public static bool MarkAmbiguousAsPrinted(int orderId, string documentKey)
+        {
+            if (_printJobStore == null)
+            {
+                AddLog("PrintQueue", $"Cannot resolve order #{orderId}: the durable queue is unavailable.");
+                return false;
+            }
+
+            try
+            {
+                var resolved = _printJobStore.MarkAmbiguousAsPrinted(orderId, documentKey, DateTime.UtcNow);
+                if (resolved)
+                {
+                    AddLog("PrintQueue", $"Order #{orderId} ambiguous print was marked printed manually; no reprint was performed.");
+                    _printJobCoordinator?.Notify();
+                }
+
+                return resolved;
+            }
+            catch (Exception ex)
+            {
+                AddLog("PrintQueue", $"Could not resolve ambiguous print for order #{orderId}: {ex}");
+                return false;
+            }
         }
 
         public static async Task<bool> SendWhatsAppMessage(byte[] pdf, string[] numbers,string orderNo)
@@ -435,22 +710,22 @@ namespace PrintingAgent
             }
             catch(Exception ex)
             {
-                Main.logs.Add(new LogEx("SendWhatsAppMessage", ex + "", DateTime.Now));
+                AddLog("SendWhatsAppMessage", ex.ToString());
                 return false;
             }
          }
 
-        public static async Task<bool> SetPrintedOrderItems(PrintRecord printRecord)
+        public static async Task<bool> SetPrintedOrderItems(OrderRDLC printData)
         {
             try
             {
-                var responseJson = await HttpHelper.Post($"{Setting.ServerURL}{Setting.UpdateOrderPrintingStatusAPI}", printRecord.PrintData, auth.Token);
+                var responseJson = await HttpHelper.Post($"{Setting.ServerURL}{Setting.UpdateOrderPrintingStatusAPI}", printData, auth.Token);
                 var apiRes = JsonConvert.DeserializeObject<PrintResult>(responseJson);
                 return apiRes?.Header?.Success ?? false;
             }
             catch (Exception ex)
             {
-                Main.logs.Add(new LogEx("SetPrintedOrderItems", ex + "", DateTime.Now));
+                AddLog("SetPrintedOrderItems", ex.ToString());
                 return false;
             }
         }
@@ -520,6 +795,8 @@ namespace PrintingAgent
 
         private void CLOSEB_Click(object sender, EventArgs e)
         {
+            _queueDirectoryLock?.Dispose();
+            _queueDirectoryLock = null;
             Application.Exit();
             Environment.Exit(1);
         }
@@ -554,9 +831,123 @@ namespace PrintingAgent
             }
             catch (Exception ex)
             {
-                logs.Add(new LogEx("GetSavedSettings", ex + "", DateTime.Now));
+                AddLog("GetSavedSettings", ex.ToString());
                 MessageBox.Show(ex + "");
             }
+        }
+
+        private bool InitializePrintQueue()
+        {
+            if (_printJobStore != null)
+                return true;
+
+            QueueDirectoryLock queueLock = null;
+
+            try
+            {
+                var queueDirectory = ResolveQueueDirectory();
+
+                if (!QueueDirectoryLock.TryAcquire(queueDirectory, out queueLock, out var lockError))
+                    throw new InvalidOperationException(lockError);
+
+                _queueDirectoryLock = queueLock;
+
+                _printJobStore = new PrintJobStore(
+                    queueDirectory,
+                    Setting.MaxPrintAttempts ?? 5,
+                    log: QueueLog);
+
+                _printJobCoordinator = new PrintJobCoordinator(
+                    _printJobStore,
+                    new MainPrintExecutor(),
+                    new MainPrintStatusClient(),
+                    new MainPrintObserver(),
+                    log: QueueLog,
+                    isPaused: () => PausePrinting);
+
+                var recovered = _printJobStore.GetAll().Count;
+
+                _printJobCoordinator.Start();
+                AddLog("PrintQueue", $"Durable print queue started at '{queueDirectory}'.");
+
+                if (recovered > 0)
+                    AddLog("PrintQueue", $"Recovered {recovered} queued order(s) from the previous agent session.");
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                queueLock?.Dispose();
+                _queueDirectoryLock = null;
+                AddLog("PrintQueue", "Durable print queue could not be initialized: " + ex);
+                _printJobCoordinator = null;
+                _printJobStore = null;
+                ChangeLabelInfo(statusLb, "Durable queue unavailable");
+                MessageBox.Show(
+                    "The durable print queue could not be initialized. PrintingAgent will close because it cannot accept orders safely.\n\n" + ex.Message,
+                    "Print queue error",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                return false;
+            }
+        }
+
+        private static bool IsUsableLogo(byte[] bytes)
+        {
+            if (bytes == null || bytes.Length == 0)
+                return false;
+
+            try
+            {
+                using (var stream = new MemoryStream(bytes))
+                using (var image = System.Drawing.Image.FromStream(
+                    stream,
+                    useEmbeddedColorManagement: false,
+                    validateImageData: true))
+                {
+                    return image.Width > 0 && image.Height > 0;
+                }
+            }
+            catch
+            {
+                // A 200 response can still be an HTML error page or a format the
+                // RDLC image control cannot render. Use the placeholder instead of
+                // making an otherwise valid order unprintable.
+                return false;
+            }
+        }
+
+        private static string ResolveLogoUrl(string logoUrl)
+        {
+            if (Uri.TryCreate(logoUrl, UriKind.Absolute, out _))
+                return logoUrl;
+
+            if (!string.IsNullOrWhiteSpace(Setting.ServerURL) &&
+                Uri.TryCreate(Setting.ServerURL, UriKind.Absolute, out var baseUri) &&
+                Uri.TryCreate(baseUri, logoUrl, out var resolved))
+            {
+                return resolved.ToString();
+            }
+
+            return logoUrl;
+        }
+
+        private static string ResolveQueueDirectory()
+        {
+            var configured = Setting.QueueDirectory;
+            if (!string.IsNullOrWhiteSpace(configured))
+            {
+                return Path.IsPathRooted(configured)
+                    ? configured
+                    : Path.Combine(Environment.CurrentDirectory, configured);
+            }
+
+            return Path.Combine(Environment.CurrentDirectory, "PrintQueue");
+        }
+
+        private static void QueueLog(string message)
+        {
+            AddLog("PrintQueue", message);
         }
 
 
@@ -567,13 +958,21 @@ namespace PrintingAgent
         {
             GetSavedSettings();
 
+            // Durable jobs are local, already accepted orders. Start their worker before
+            // the cloud login dialog so a restart while offline can still recover and
+            // print them. SignalR and authenticated backend calls remain unchanged.
+            if (!InitializePrintQueue())
+            {
+                BeginInvoke(new Action(Close));
+                return;
+            }
+            EnsureOrderIntakeWorker();
 
             Login lgn = new Login();
             lgn.ShowDialog();
 
             if (!auth.IsAuth)
             {
-                btnStart.Enabled = false;
                 btnStart.Enabled = false;
                 btnContinue.Enabled = false;
                 btnPause.Enabled = false;
@@ -630,6 +1029,7 @@ namespace PrintingAgent
             btnPause.Visible = true;
             btnContinue.Visible = false;
             PausePrinting = false;
+            _printJobCoordinator?.Notify();
         }
 
         private void btnPause_Click(object sender, EventArgs e)
