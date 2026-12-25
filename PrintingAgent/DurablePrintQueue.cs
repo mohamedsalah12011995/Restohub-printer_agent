@@ -20,6 +20,9 @@ namespace PrintingAgent
         private readonly Func<string, string> _unprotect;
         private readonly object _gate = new object();
         private List<LocalPrintJob> _jobs;
+        public bool IsCorrupt { get; private set; }
+        public string CorruptQuarantinePath { get; private set; }
+        public string LoadError { get; private set; }
 
         public DurablePrintQueue(string path, Func<string, string> protect = null,
             Func<string, string> unprotect = null)
@@ -44,7 +47,7 @@ namespace PrintingAgent
 
         public bool UpsertClaimed(DurablePrintJob job, DateTime nowUtc)
         {
-            if (job == null || job.Id == Guid.Empty) return false;
+            if (IsCorrupt || job == null || job.Id == Guid.Empty) return false;
             lock (_gate)
             {
                 var existing = Find(job);
@@ -88,6 +91,7 @@ namespace PrintingAgent
 
         public List<LocalPrintJob> Due(DateTime nowUtc)
         {
+            if (IsCorrupt) return new List<LocalPrintJob>();
             lock (_gate)
             {
                 return _jobs
@@ -97,6 +101,68 @@ namespace PrintingAgent
                     .ThenBy(j => j.Job.PrinterId ?? int.MaxValue)
                     .ThenBy(j => j.Job.CreatedAtUtc)
                     .Select(Clone).ToList();
+            }
+        }
+
+        public bool RestoreBackup()
+        {
+            lock (_gate)
+            {
+                if (!IsCorrupt) return false;
+                var backup = _path + ".bak";
+                if (!File.Exists(backup)) return false;
+                try
+                {
+                    var jobs = Parse(File.ReadAllText(backup));
+                    _jobs = jobs;
+                    IsCorrupt = false;
+                    LoadError = null;
+                    RecoverAfterCrash();
+                    Save();
+                    return true;
+                }
+                catch { return false; }
+            }
+        }
+
+        public bool AcknowledgeCorruptQueue(string operatorName, string note, DateTime nowUtc)
+        {
+            lock (_gate)
+            {
+                if (!IsCorrupt) return false;
+                Directory.CreateDirectory(Path.GetDirectoryName(_path));
+                var auditPath = _path + ".corrupt-ack-" + nowUtc.ToString("yyyyMMddHHmmss") + ".json";
+                File.WriteAllText(auditPath, JsonConvert.SerializeObject(new
+                {
+                    acknowledgedAtUtc = nowUtc,
+                    operatorName,
+                    note,
+                    quarantinePath = CorruptQuarantinePath,
+                    loadError = LoadError
+                }, Formatting.Indented));
+                _jobs = new List<LocalPrintJob>();
+                IsCorrupt = false;
+                LoadError = null;
+                Save();
+                return true;
+            }
+        }
+
+        public void RecordOperatorResolution(Guid jobId, string resolution, string note,
+            string state, DateTime nowUtc, bool? whatsAppPending = null)
+        {
+            lock (_gate)
+            {
+                var job = _jobs.FirstOrDefault(j => j.Job.Id == jobId);
+                if (job == null) return;
+                job.OperatorResolution = resolution;
+                job.OperatorNote = note;
+                job.OperatorResolvedAtUtc = nowUtc;
+                job.State = state;
+                job.UpdatedAtUtc = nowUtc;
+                job.LastError = note;
+                if (whatsAppPending.HasValue) job.WhatsAppPending = whatsAppPending.Value;
+                Save();
             }
         }
 
@@ -238,28 +304,51 @@ namespace PrintingAgent
 
         private List<LocalPrintJob> Load()
         {
+            if (!File.Exists(_path)) return new List<LocalPrintJob>();
             try
             {
-                if (!File.Exists(_path)) return new List<LocalPrintJob>();
-                var jobs = JsonConvert.DeserializeObject<List<LocalPrintJob>>(File.ReadAllText(_path));
-                return jobs ?? new List<LocalPrintJob>();
+                return Parse(File.ReadAllText(_path));
             }
-            catch
+            catch (Exception ex)
             {
-                // Preserve a corrupt queue for inspection instead of silently
-                // discarding potentially unprinted jobs.
+                // Fail closed: this file is the only local memory that paper
+                // may already have exited. Quarantine it and block claim /
+                // printing until an operator restores or acknowledges it.
+                IsCorrupt = true;
+                LoadError = ex.Message;
                 try
                 {
-                    if (File.Exists(_path))
-                        File.Copy(_path, _path + ".corrupt-" + DateTime.UtcNow.ToString("yyyyMMddHHmmss"), true);
+                    CorruptQuarantinePath = _path + ".corrupt-" +
+                        DateTime.UtcNow.ToString("yyyyMMddHHmmssfff");
+                    File.Move(_path, CorruptQuarantinePath);
                 }
-                catch { }
+                catch
+                {
+                    try
+                    {
+                        CorruptQuarantinePath = _path + ".corrupt-" +
+                            DateTime.UtcNow.ToString("yyyyMMddHHmmssfff");
+                        File.Copy(_path, CorruptQuarantinePath, true);
+                    }
+                    catch { CorruptQuarantinePath = _path; }
+                }
                 return new List<LocalPrintJob>();
             }
         }
 
+        private static List<LocalPrintJob> Parse(string json)
+        {
+            var jobs = JsonConvert.DeserializeObject<List<LocalPrintJob>>(json);
+            if (jobs == null || jobs.Any(j => j == null || j.Job == null || j.Job.Id == Guid.Empty))
+                throw new InvalidDataException("Durable print queue contains an invalid job record.");
+            return jobs;
+        }
+
         private void Save()
         {
+            if (IsCorrupt)
+                throw new InvalidOperationException(
+                    "Local print queue is corrupt and quarantined; operator recovery is required.");
             Directory.CreateDirectory(Path.GetDirectoryName(_path));
             var temp = _path + ".tmp";
             var json = JsonConvert.SerializeObject(_jobs, Formatting.Indented);
@@ -272,6 +361,7 @@ namespace PrintingAgent
             }
             if (File.Exists(_path)) File.Replace(temp, _path, null);
             else File.Move(temp, _path);
+            try { File.Copy(_path, _path + ".bak", true); } catch { }
         }
 
         private static LocalPrintJob Clone(LocalPrintJob job) =>

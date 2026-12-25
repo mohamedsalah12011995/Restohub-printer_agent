@@ -89,6 +89,7 @@ internal static class Program
             "{\"jobId\":\"" + Guid.NewGuid() + "\",\"orderId\":7,\"version\":1}");
         Check(wakeup.OrderId == 7 && wakeup.Version == 1, "PrintJobWakeup payload parses");
         await CheckUnauthorizedPreservesQueueAsync();
+        await CheckCorruptQueueAndOperatorAsync();
         var progressDir = Path.Combine(Path.GetTempPath(), "restohub-progress-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(progressDir);
         var progressPath = Path.Combine(progressDir, "q.json");
@@ -338,6 +339,61 @@ internal static class Program
         catch (DurablePrintApiException ex) { unauthorized = ex.IsUnauthorized; }
         Check(unauthorized && queue.Snapshot().Count == 1,
             "401/device revoke surfaces and preserves local queue");
+        Directory.Delete(dir, true);
+    }
+
+    private static async Task CheckCorruptQueueAndOperatorAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-corrupt-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "q.json");
+        File.WriteAllText(path, "{not-json");
+        var corrupt = new DurablePrintQueue(path);
+        Check(corrupt.IsCorrupt && File.Exists(corrupt.CorruptQuarantinePath) &&
+              !corrupt.UpsertClaimed(NewJob(200), DateTime.UtcNow) &&
+              corrupt.Due(DateTime.UtcNow).Count == 0,
+            "corrupt queue is quarantined and fails closed for claim/printing");
+        Check(corrupt.AcknowledgeCorruptQueue("operator", "checked server manually", DateTime.UtcNow) &&
+              !corrupt.IsCorrupt && Directory.GetFiles(dir, "*.corrupt-ack-*.json").Length == 1,
+            "corrupt queue acknowledgement is explicit and audited");
+
+        var backupPath = Path.Combine(dir, "backup.json");
+        var backupQueue = new DurablePrintQueue(backupPath);
+        var backupJob = NewJob(201); backupQueue.UpsertClaimed(backupJob, DateTime.UtcNow);
+        File.WriteAllText(backupPath, "[]broken");
+        var restored = new DurablePrintQueue(backupPath);
+        Check(restored.IsCorrupt && restored.RestoreBackup() &&
+              restored.Snapshot().Single().Job.Id == backupJob.Id,
+            "corrupt queue can restore last-known-good backup");
+
+        var api = new FakeApi();
+        var queue = new DurablePrintQueue(Path.Combine(dir, "operator.json"));
+        var ambiguous = NewJob(202); ambiguous.PrintAttemptId = Guid.NewGuid();
+        queue.UpsertClaimed(ambiguous, DateTime.UtcNow);
+        queue.MarkPaperStarted(ambiguous.Id, DateTime.UtcNow);
+        queue.Transition(ambiguous.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow);
+        var coordinator = new DurablePrintCoordinator(queue, api,
+            (job, context) => Task.FromResult(DurableExecutionResult.Printed(false)));
+        Check(await coordinator.ReturnAmbiguousToServerAsync(
+                  ambiguous.Id, "operator", "paper did not exit", CancellationToken.None) &&
+              api.Stages.Contains("Returned") &&
+              queue.Snapshot().Single().OperatorResolution.StartsWith("ReturnedToServerBy:"),
+            "operator can return Ambiguous job to server with saved lease and audit");
+        var reissued = NewJob(202); reissued.Id = ambiguous.Id;
+        reissued.PrintAttemptId = Guid.NewGuid(); reissued.IdempotencyKey = ambiguous.IdempotencyKey;
+        Check(queue.UpsertClaimed(reissued, DateTime.UtcNow) &&
+              queue.Due(DateTime.UtcNow).Single().Job.PrintAttemptId == reissued.PrintAttemptId,
+            "returned Ambiguous job can be reissued as a new print attempt");
+
+        var printedJob = NewJob(203); printedJob.PrintAttemptId = Guid.NewGuid();
+        queue.UpsertClaimed(printedJob, DateTime.UtcNow);
+        queue.MarkPaperStarted(printedJob.Id, DateTime.UtcNow);
+        queue.Transition(printedJob.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow);
+        Check(await coordinator.ResolveAmbiguousAsPrintedAsync(
+                  printedJob.Id, "operator", "paper in hand", CancellationToken.None) &&
+              api.Stages.Contains("Printed") &&
+              queue.Snapshot().All(j => j.Job.Id != printedJob.Id),
+            "operator can mark Ambiguous job printed without reprinting");
         Directory.Delete(dir, true);
     }
 
