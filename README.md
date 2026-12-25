@@ -41,7 +41,8 @@ counter and shown in status/tray. The agent logs a warning at startup.
 4. ACK `Received` → `Printing` → `Spooled` → `Printed`. `Failed` means
    **no byte was written** and is the only automatic-retry outcome.
    WhatsApp is sent only after `Printed` ACK, with a stable
-   `Idempotency-Key` header/form field persisted before sending. The
+   recipient-scoped `Idempotency-Key` header/form field (recipient hash, no
+   phone plaintext) persisted before sending. The
    backend/WhatsApp endpoint must deduplicate that key; if it ignores it,
    a crash after provider acceptance but before local MarkSent can still
    duplicate the message.
@@ -50,6 +51,8 @@ counter and shown in status/tray. The agent logs a warning at startup.
    during printing, becomes `Ambiguous`: no Failed ACK, no automatic
    retry/reprint. Use tray **Print queue** to mark it printed or return it
    to the server with the saved lease/attempt and an operator note.
+   Returning a job with Paper bytes = YES requires a second explicit
+   duplicate-risk confirmation and is audited as such.
 6. If the Printed ACK fails after printing, the job stays
    `PrintedPendingAck` and only the ACK/WhatsApp is retried.
 7. A corrupt local queue is quarantined and blocks claim/printing until an

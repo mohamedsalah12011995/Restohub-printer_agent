@@ -126,6 +126,7 @@ internal static class Program
         await CheckThreadSafeStoresAndLoopSupervisorAsync();
         await CheckPaperStartedHttpBeforeWireAndRecordCallSiteAsync();
         await CheckLoopTimeoutLifecycleDurableLogAsync();
+        await CheckReturnDuplicateRiskAndWhatsAppScopeAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -262,19 +263,24 @@ internal static class Program
 
     private sealed class FakeApi : IDurablePrintApi
     {
+        private readonly object _gate = new object();
+        public Guid? RenewAttemptOverride;
         public DurablePrintJob NextJob; public int ClaimCalls; public int PrintedAckFailures;
         public bool ConflictOnReceived; public Guid PoisonJobId; public bool ConflictOnPrinted; public bool ConflictOnPaperStarted; public HttpStatusCode? PaperStartedFailure; public int PaperStartedFailures; public int RenewDelayMs; public Action OnPaperStarted; public bool RotateLease; public System.Collections.Generic.List<string> AckTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<string> RenewTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<bool> PaperStartedValues = new System.Collections.Generic.List<bool>(); public System.Collections.Generic.List<string> Stages =
             new System.Collections.Generic.List<string>();
         public Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct)
         {
-            ClaimCalls++;
-            var jobs = new System.Collections.Generic.List<DurablePrintJob>();
-            if (NextJob != null) { jobs.Add(NextJob); NextJob = null; }
-            return Task.FromResult(new ClaimPrintJobsResponse { Jobs = jobs });
+            lock (_gate)
+            {
+                ClaimCalls++;
+                var jobs = new System.Collections.Generic.List<DurablePrintJob>();
+                if (NextJob != null) { jobs.Add(NextJob); NextJob = null; }
+                return Task.FromResult(new ClaimPrintJobsResponse { Jobs = jobs });
+            }
         }
         public Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage, string error, CancellationToken ct, Guid? printAttemptId = null, bool paperStarted = false)
         {
-            Stages.Add(stage); PaperStartedValues.Add(paperStarted); AckTokens.Add(leaseToken);
+            lock (_gate) { Stages.Add(stage); PaperStartedValues.Add(paperStarted); AckTokens.Add(leaseToken); }
             if (stage == "PaperStarted") OnPaperStarted?.Invoke();
             if (stage == "Received" && jobId == PoisonJobId)
                 throw new InvalidOperationException("poison job");
@@ -296,13 +302,15 @@ internal static class Program
         public async Task<DurablePrintJob> RenewLeaseAsync(Guid jobId, string leaseToken,
             Guid? printAttemptId, CancellationToken ct)
         {
-            RenewCalls++; RenewTokens.Add(leaseToken);
+            int renewCall;
+            lock (_gate) { RenewCalls++; renewCall = RenewCalls; RenewTokens.Add(leaseToken); }
             if (RenewDelayMs > 0) await Task.Delay(RenewDelayMs, ct);
             if (ConflictOnRenew)
                 throw new DurablePrintApiException(HttpStatusCode.Conflict, "lease lost");
             return new DurablePrintJob { Id = jobId,
-                LeaseToken = RotateLease ? "rotated-" + RenewCalls : leaseToken,
-                LeaseExpiresAtUtc = DateTime.UtcNow.AddMinutes(5), PrintAttemptId = printAttemptId };
+                LeaseToken = RotateLease ? "rotated-" + renewCall : leaseToken,
+                LeaseExpiresAtUtc = DateTime.UtcNow.AddMinutes(5),
+                PrintAttemptId = RenewAttemptOverride ?? printAttemptId };
         }
     }
 
@@ -799,7 +807,8 @@ internal static class Program
     {
         var dir = Path.Combine(Path.GetTempPath(), "restohub-32-31-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
-        // 3.2: two concurrent retry clicks; only one may renew/print.
+        // 3.2: true thread concurrency (barrier-released Task.Run calls),
+        // not two awaits interleaved on one thread.
         var queue = new DurablePrintQueue(Path.Combine(dir, "gate.json"));
         var job = NewJob(500); job.PrintAttemptId = Guid.NewGuid();
         queue.UpsertClaimed(job, DateTime.UtcNow);
@@ -807,15 +816,59 @@ internal static class Program
         var api = new FakeApi { RenewDelayMs = 150 };
         var prints = 0; var whatsApps = 0;
         var coordinator = new DurablePrintCoordinator(queue, api,
-            async (j, context) => { await context.MarkPaperStarted(); prints++;
+            async (j, context) => { await context.MarkPaperStarted();
+                Interlocked.Increment(ref prints);
                 await Task.Delay(80); return DurableExecutionResult.Printed(true); },
-            async (j, ct) => { whatsApps++; await Task.Delay(80); return true; });
-        var results = await Task.WhenAll(
-            coordinator.RetryAmbiguousNoPaperAsync(job.Id, "op-a", "no paper", CancellationToken.None),
-            coordinator.RetryAmbiguousNoPaperAsync(job.Id, "op-b", "no paper", CancellationToken.None));
-        Check(results.Count(r => r) == 1 && prints == 1 && whatsApps == 1 &&
-              queue.Snapshot().Count == 0,
-            "3.2 concurrent RetryAmbiguousNoPaper calls print and WhatsApp once");
+            async (j, ct) => { Interlocked.Increment(ref whatsApps);
+                await Task.Delay(80); return true; });
+        using (var startGate = new ManualResetEventSlim(false))
+        {
+            var first = Task.Run(async () => { startGate.Wait();
+                return await coordinator.RetryAmbiguousNoPaperAsync(
+                    job.Id, "op-a", "no paper", CancellationToken.None); });
+            var second = Task.Run(async () => { startGate.Wait();
+                return await coordinator.RetryAmbiguousNoPaperAsync(
+                    job.Id, "op-b", "no paper", CancellationToken.None); });
+            startGate.Set();
+            var results = await Task.WhenAll(first, second);
+            Check(results.Count(r => r) == 1 && prints == 1 && whatsApps == 1 &&
+                  queue.Snapshot().Count == 0,
+                "3.2 true-thread concurrent RetryAmbiguousNoPaper calls print and WhatsApp once");
+        }
+
+        // Retry racing a live reconcile loop on another thread.
+        var raceQueue = new DurablePrintQueue(Path.Combine(dir, "race.json"));
+        var raceJob = NewJob(503); raceJob.PrintAttemptId = Guid.NewGuid();
+        raceQueue.UpsertClaimed(raceJob, DateTime.UtcNow);
+        raceQueue.Transition(raceJob.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow);
+        var raceApi = new FakeApi { RenewDelayMs = 60 };
+        var racePrints = 0; var raceWhatsApps = 0;
+        var raceCoordinator = new DurablePrintCoordinator(raceQueue, raceApi,
+            async (j, context) => { await context.MarkPaperStarted();
+                Interlocked.Increment(ref racePrints);
+                await Task.Delay(60); return DurableExecutionResult.Printed(true); },
+            async (j, ct) => { Interlocked.Increment(ref raceWhatsApps);
+                await Task.Delay(60); return true; });
+        using (var raceGate = new ManualResetEventSlim(false))
+        {
+            var retryTask = Task.Run(async () => { raceGate.Wait();
+                return await raceCoordinator.RetryAmbiguousNoPaperAsync(
+                    raceJob.Id, "operator", "no paper", CancellationToken.None); });
+            var reconcileTask = Task.Run(async () =>
+            {
+                raceGate.Wait();
+                for (var i = 0; i < 50 && raceQueue.Snapshot().Count > 0; i++)
+                {
+                    await raceCoordinator.ReconcileAsync(CancellationToken.None);
+                    await Task.Delay(20);
+                }
+            });
+            raceGate.Set();
+            await Task.WhenAll(retryTask, reconcileTask);
+            Check(racePrints == 1 && raceWhatsApps == 1 &&
+                  raceQueue.Snapshot().Count == 0,
+                "3.2 retry racing live ReconcileAsync on another thread prints once");
+        }
         Check(!queue.RecordOperatorResolution(job.Id, "late", "late",
                   LocalPrintStates.Claimed, DateTime.UtcNow),
             "3.2 operator resolution transition is conditional on Ambiguous");
@@ -950,7 +1003,8 @@ internal static class Program
                   "no paper", CancellationToken.None),
             "compat Ambiguous null-attempt never auto-reprints and retry-no-paper is refused");
         Check(await ambCoordinator.ReturnAmbiguousToServerAsync(ambJob.Id, "operator",
-                  "checked: return for reissue", CancellationToken.None) &&
+                  "checked: return for reissue", CancellationToken.None,
+                  confirmDuplicateRisk: true) &&
               ambQueue.Snapshot().Single().State == LocalPrintStates.Superseded,
             "compat Ambiguous null-attempt can Return to server");
         var reissuedNull = NewJob(701); reissuedNull.Id = ambJob.Id;
@@ -1210,6 +1264,61 @@ internal static class Program
         sink("DurablePrint", "Operator retry");
         Check(ring.SequenceEqual(durable) && durable.Count == 2,
             "D5 coordinator log reaches durable AgentLog, not ring only");
+    }
+
+
+    private static async Task CheckReturnDuplicateRiskAndWhatsAppScopeAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-d4-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var queue = new DurablePrintQueue(Path.Combine(dir, "q.json"));
+        var job = NewJob(1200);
+        queue.UpsertClaimed(job, DateTime.UtcNow);
+        queue.MarkPaperStarted(job.Id, DateTime.UtcNow);
+        queue.MarkPaperWriteStarting(job.Id, DateTime.UtcNow, true);
+        queue.Transition(job.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow);
+        var api = new FakeApi();
+        var logs = new System.Collections.Generic.List<string>();
+        var coordinator = new DurablePrintCoordinator(queue, api,
+            (j, context) => Task.FromResult(DurableExecutionResult.Printed(false)),
+            log: (source, message) => logs.Add(message));
+        Check(!await coordinator.ReturnAmbiguousToServerAsync(job.Id, "operator",
+                  "return it", CancellationToken.None) &&
+              queue.Snapshot().Single().State == LocalPrintStates.Ambiguous &&
+              !api.Stages.Contains("Returned") &&
+              logs.Any(x => x.Contains("duplicate-risk confirmation required")),
+            "D4 Return with PaperBytesWritten=YES is refused without explicit duplicate-risk confirmation");
+        Check(await coordinator.ReturnAmbiguousToServerAsync(job.Id, "operator",
+                  "checked printer", CancellationToken.None, confirmDuplicateRisk: true) &&
+              queue.Snapshot().Single().State == LocalPrintStates.Superseded &&
+              queue.Snapshot().Single().OperatorNote.Contains("DUPLICATE-RISK CONFIRMED"),
+            "D4 Return with bytes succeeds only with explicit confirmation and audit note");
+
+        var keyA = queue.EnsureWhatsAppIdempotencyKey(job.Id, DateTime.UtcNow, "+201000000001");
+        var keyAAgain = queue.EnsureWhatsAppIdempotencyKey(job.Id, DateTime.UtcNow, "+201000000001");
+        var keyB = queue.EnsureWhatsAppIdempotencyKey(job.Id, DateTime.UtcNow, "+201000000002");
+        Check(keyA == keyAAgain && keyA != keyB &&
+              !keyA.Contains("201000000001") && keyA.Contains("recipient-"),
+            "WhatsApp idempotency key is recipient-scoped, stable, and contains no phone plaintext");
+
+        // Renew must not change attempt; agent logs and keeps claimed attempt.
+        var renewQueue = new DurablePrintQueue(Path.Combine(dir, "renew.json"));
+        var renewJob = NewJob(1201);
+        var renewApi = new FakeApi { NextJob = renewJob, RenewAttemptOverride = Guid.NewGuid() };
+        var renewLogs = new System.Collections.Generic.List<string>();
+        var renewCoordinator = new DurablePrintCoordinator(renewQueue, renewApi,
+            async (j, context) =>
+            {
+                await Task.Delay(170, context.CancellationToken);
+                await context.MarkPaperStarted();
+                return DurableExecutionResult.Printed(false);
+            }, null, (source, message) => renewLogs.Add(message),
+            TimeSpan.FromMilliseconds(40));
+        await renewCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(renewLogs.Any(x => x.Contains("renew changed printAttemptId")) &&
+              renewQueue.Snapshot().Count == 0,
+            "renew printAttemptId change is contract violation; agent keeps claimed attempt");
+        Directory.Delete(dir, true);
     }
 
 

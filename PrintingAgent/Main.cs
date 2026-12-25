@@ -509,6 +509,8 @@ namespace PrintingAgent
             if (logo == null) return false;
             var report = GenerateReport(record, logo);
             var pdf = report.Render("PDF", GetReportSize(record));
+            local.WhatsAppIdempotencyKey = _durableQueue.EnsureWhatsAppIdempotencyKey(
+                local.Job.Id, DateTime.UtcNow, record.PrintData.CustomerPhone);
             var sent = await SendWhatsAppMessage(pdf, new[] { record.PrintData.CustomerPhone },
                 "Order_" + record.PrintData.SerialNo, local.WhatsAppIdempotencyKey);
             await MarkAsSended(record.PrintData.Id, sent, record.PrintData.CustomerPhone);

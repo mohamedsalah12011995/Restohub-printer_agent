@@ -101,11 +101,24 @@ namespace PrintingAgent
             var action = printed ? "mark this Ambiguous job PRINTED" : "RETURN this Ambiguous job to the server for reissue";
             if (MessageBox.Show(this, "Confirm: " + action + "?", "Operator decision",
                     MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            var confirmDuplicateRisk = false;
+            if (!printed)
+            {
+                var selected = _queue.Get(jobId.Value);
+                if (selected != null && selected.PaperBytesWritten)
+                {
+                    if (MessageBox.Show(this,
+                            "WARNING: Paper bytes = YES. Returning this job will reissue it and may print a DUPLICATE receipt. Confirm you checked the printer/paper and explicitly accept duplicate risk?",
+                            "Duplicate print risk", MessageBoxButtons.YesNo,
+                            MessageBoxIcon.Stop) != DialogResult.Yes) return;
+                    confirmDuplicateRisk = true;
+                }
+            }
             try
             {
                 var ok = printed
                     ? await _coordinator.ResolveAmbiguousAsPrintedAsync(jobId.Value, Environment.UserName, _note.Text, CancellationToken.None)
-                    : await _coordinator.ReturnAmbiguousToServerAsync(jobId.Value, Environment.UserName, _note.Text, CancellationToken.None);
+                    : await _coordinator.ReturnAmbiguousToServerAsync(jobId.Value, Environment.UserName, _note.Text, CancellationToken.None, confirmDuplicateRisk);
                 MessageBox.Show(this, ok ? "Resolution recorded." : "Selected job is not Ambiguous.");
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message); }
