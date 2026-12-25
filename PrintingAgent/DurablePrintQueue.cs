@@ -19,14 +19,17 @@ namespace PrintingAgent
         private readonly Func<string, string> _protect;
         private readonly Func<string, string> _unprotect;
         private readonly object _gate = new object();
+        private readonly Action<string, string> _log;
+        public int RecoveredAmbiguousCount { get; private set; }
         private List<LocalPrintJob> _jobs;
         public bool IsCorrupt { get; private set; }
         public string CorruptQuarantinePath { get; private set; }
         public string LoadError { get; private set; }
 
         public DurablePrintQueue(string path, Func<string, string> protect = null,
-            Func<string, string> unprotect = null)
+            Func<string, string> unprotect = null, Action<string, string> log = null)
         {
+            _log = log ?? ((a, b) => { });
             _path = path;
             _protect = protect ?? (v => v);
             _unprotect = unprotect ?? (v => v);
@@ -321,6 +324,10 @@ namespace PrintingAgent
                 {
                     job.State = LocalPrintStates.Ambiguous;
                     job.LastError = "Recovered after restart during printing; manual reconciliation required.";
+                    RecoveredAmbiguousCount++;
+                    _log("DurableQueue", "Ambiguous job recovered after restart: order " +
+                        job.Job.OrderId + ", paperStarted=" + job.PaperStarted +
+                        "; operator decision required.");
                     changed = true;
                 }
             }

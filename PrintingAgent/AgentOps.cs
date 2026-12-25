@@ -109,6 +109,22 @@ namespace PrintingAgent
         }
     }
 
+
+    /// <summary>Proactive Ambiguous signal: notify once per changed job set.</summary>
+    public class AmbiguousSignalTracker
+    {
+        private string _lastKey = string.Empty;
+        public bool ShouldNotify(System.Collections.Generic.IEnumerable<Guid> jobIds)
+        {
+            var key = string.Join(",", (jobIds ?? Enumerable.Empty<Guid>())
+                .OrderBy(id => id).Select(id => id.ToString()));
+            if (key == _lastKey) return false;
+            _lastKey = key;
+            return key.Length > 0;
+        }
+        public void Reset() => _lastKey = string.Empty;
+    }
+
     /// <summary>Unique durable progress key for one record occurrence.</summary>
     public static class DurableRecordKey
     {

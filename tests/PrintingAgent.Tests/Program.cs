@@ -115,6 +115,7 @@ internal static class Program
         Directory.Delete(progressDir, true);
         await CheckAttemptResetRecordKeyAndZeroPagesAsync();
         await CheckPaperStartedAckAndTimeoutDisposeAsync();
+        await CheckAmbiguousSignalAndRetryNoPaperAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -595,6 +596,47 @@ internal static class Program
             () => { throw new InvalidOperationException("marker flush failed"); });
         Check(markerOutcome == NetworkPrintOutcome.AmbiguousAfterPaper && markerStream.Length == 0,
             "marker failure writes no byte and is not retryable Failed");
+        Directory.Delete(dir, true);
+    }
+
+
+    private static async Task CheckAmbiguousSignalAndRetryNoPaperAsync()
+    {
+        var tracker = new AmbiguousSignalTracker();
+        var id = Guid.NewGuid();
+        Check(tracker.ShouldNotify(new[] { id }) && !tracker.ShouldNotify(new[] { id }) &&
+              !tracker.ShouldNotify(new Guid[0]) && tracker.ShouldNotify(new[] { id }),
+            "N6 Ambiguous signal fires once per changed job set");
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-n6-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "q.json");
+        var queue = new DurablePrintQueue(path);
+        var job = NewJob(403); job.PrintAttemptId = Guid.NewGuid();
+        queue.UpsertClaimed(job, DateTime.UtcNow);
+        queue.Transition(job.Id, LocalPrintStates.Printing, DateTime.UtcNow);
+        var logs = new System.Collections.Generic.List<string>();
+        var recovered = new DurablePrintQueue(path, null, null, (src, msg) => logs.Add(msg));
+        Check(recovered.RecoveredAmbiguousCount == 1 && logs.Any(m => m.Contains("Ambiguous")) &&
+              !recovered.Snapshot().Single().PaperStarted,
+            "N6 restart Ambiguous is logged and counted, not silent");
+        var api = new FakeApi();
+        var prints = 0;
+        var coordinator = new DurablePrintCoordinator(recovered, api, async (j, context) =>
+        {
+            await context.MarkPaperStarted(); prints++;
+            return DurableExecutionResult.Printed(false);
+        });
+        Check(await coordinator.RetryAmbiguousNoPaperAsync(job.Id, "operator",
+                  "checked printer, no paper", CancellationToken.None) && prints == 1 &&
+              recovered.Snapshot().Count == 0,
+            "N7 Ambiguous PaperStarted=false operator retry prints same attempt once");
+        var paperJob = NewJob(404); paperJob.PrintAttemptId = Guid.NewGuid();
+        recovered.UpsertClaimed(paperJob, DateTime.UtcNow);
+        recovered.MarkPaperStarted(paperJob.Id, DateTime.UtcNow);
+        recovered.Transition(paperJob.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow);
+        Check(!await coordinator.RetryAmbiguousNoPaperAsync(paperJob.Id, "operator",
+                  "unsafe", CancellationToken.None) && prints == 1,
+            "N7 retry is refused after paper started");
         Directory.Delete(dir, true);
     }
 
