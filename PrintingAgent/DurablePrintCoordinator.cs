@@ -22,8 +22,10 @@ namespace PrintingAgent
 
     public class DurableExecutionContext
     {
-        public Action MarkPaperStarted { get; set; }
+        public Func<Task> MarkPaperStarted { get; set; }
         public CancellationToken CancellationToken { get; set; }
+        public bool PaperStartedAckConflict { get; set; }
+        public Exception PaperStartedAckException { get; set; }
     }
 
     /// <summary>
@@ -193,16 +195,41 @@ namespace PrintingAgent
             }
 
             var renewalConflict = new bool[1];
+            DurableExecutionContext context = null;
             using (var executeCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-            var context = new DurableExecutionContext
+            context = new DurableExecutionContext
             {
                 CancellationToken = executeCts.Token,
-                MarkPaperStarted = () =>
+                MarkPaperStarted = async () =>
                 {
+                    // Local point-of-no-return first (Flush(true)), then tell
+                    // the server before the first printer byte. If fencing
+                    // cannot be proved, throwing here prevents any byte.
                     _queue.MarkPaperStarted(local.Job.Id, DateTime.UtcNow);
                     local.PaperStarted = true;
                     local.PaperStartedAtUtc = DateTime.UtcNow;
+                    try
+                    {
+                        await _api.AckAsync(local.Job.Id, lease, "PaperStarted", null,
+                            executeCts.Token, local.Job.PrintAttemptId, true).ConfigureAwait(false);
+                    }
+                    catch (DurablePrintApiException ex) when (ex.IsConflict)
+                    {
+                        context.PaperStartedAckConflict = true;
+                        context.PaperStartedAckException = ex;
+                        _queue.Transition(local.Job.Id, LocalPrintStates.Superseded,
+                            DateTime.UtcNow, "PaperStarted ACK conflict; no byte was written.");
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        context.PaperStartedAckException = ex;
+                        _queue.Transition(local.Job.Id, LocalPrintStates.Ambiguous,
+                            DateTime.UtcNow,
+                            "PaperStarted ACK not accepted; no byte was written, operator resolution required: " + ex.Message);
+                        throw;
+                    }
                 }
             };
             var renewal = RenewLeaseLoopAsync(local, executeCts, renewalConflict);
@@ -220,6 +247,9 @@ namespace PrintingAgent
             }
 
             }
+            if (context?.PaperStartedAckConflict == true) return;
+            if (context?.PaperStartedAckException is DurablePrintApiException paperEx &&
+                paperEx.IsUnauthorized) throw paperEx;
             if (renewalConflict[0] && result.Outcome == DurablePrintOutcome.Printed)
                 result = DurableExecutionResult.Ambiguous(
                     "Lease renewal conflict during printing; operator reconciliation required.");

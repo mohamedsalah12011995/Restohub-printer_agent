@@ -40,7 +40,7 @@ namespace PrintingAgent
             await PrintAsync(report, CancellationToken.None, null) == NetworkPrintOutcome.Printed;
 
         public async Task<NetworkPrintOutcome> PrintAsync(LocalReport report,
-            CancellationToken ct, Action beforeFirstWrite, TimeSpan? writeTimeout = null)
+            CancellationToken ct, Func<Task> beforeFirstWrite, TimeSpan? writeTimeout = null)
         {
             m_report = report;
             RenderReportToImages();
@@ -88,8 +88,9 @@ namespace PrintingAgent
         }
 
         private async Task<NetworkPrintOutcome> SendToNetworkPrinter(
-            List<byte[]> pages, CancellationToken ct, Action beforeFirstWrite, TimeSpan writeTimeout)
+            List<byte[]> pages, CancellationToken ct, Func<Task> beforeFirstWrite, TimeSpan writeTimeout)
         {
+            var paperStarted = false;
             try
             {
                 if (!await IsPrinterActiveAsync(m_printerIP, m_printerPort))
@@ -100,18 +101,30 @@ namespace PrintingAgent
                     var connect = client.ConnectAsync(m_printerIP, m_printerPort);
                     var completed = await Task.WhenAny(connect, Task.Delay(writeTimeout, ct));
                     if (completed != connect || !client.Connected)
+                    {
+                        try { client.Close(); } catch { }
                         return NetworkPrintOutcome.FailedBeforePaper;
+                    }
                     using (NetworkStream stream = client.GetStream())
                     {
                         stream.WriteTimeout = client.SendTimeout;
                         return await PrinterSocketWriter.WritePagesAsync(
-                            stream, pages, writeTimeout, ct, beforeFirstWrite);
+                            stream, pages, writeTimeout, ct, async () =>
+                            {
+                                paperStarted = true;
+                                if (beforeFirstWrite != null)
+                                    await beforeFirstWrite().ConfigureAwait(false);
+                            });
                     }
                 }
             }
             catch
             {
-                return NetworkPrintOutcome.FailedBeforePaper;
+                // Dispose/close failures after bytes were written are not
+                // FailedBeforePaper (N5); the marker is the source of truth.
+                return paperStarted
+                    ? NetworkPrintOutcome.AmbiguousAfterPaper
+                    : NetworkPrintOutcome.FailedBeforePaper;
             }
         }
 
