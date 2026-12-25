@@ -377,7 +377,7 @@ namespace PrintingAgent
                     delay = await DurablePollRunner.RunOnceAsync(
                         async () => { await ReconcileDurableAsync("Poll"); NotifyAmbiguousIfNeeded(); },
                         () => HandleUnauthorizedAsync("Poll"),
-                        ex => logs.Add(new LogEx("Poll", ex.Message, DateTime.Now)),
+                        ex => { logs.Add(new LogEx("Poll", ex.Message, DateTime.Now)); AgentLog.Write("Poll", ex.Message); },
                         () => _authRecovery.RecordSuccess(),
                         TimeSpan.FromSeconds(seconds), token);
                 }
@@ -431,7 +431,7 @@ namespace PrintingAgent
                 await HandleUnauthorizedAsync(context);
             }
             catch (OperationCanceledException) { }
-            catch (Exception ex) { logs.Add(new LogEx(context, ex.Message, DateTime.Now)); }
+            catch (Exception ex) { logs.Add(new LogEx(context, ex.Message, DateTime.Now)); AgentLog.Write(context, ex.Message); }
         }
 
         private async Task<List<PrintRecord>> FetchPrintRecordsAsync(int orderId)
