@@ -83,7 +83,9 @@ Response `200`:
   violation and keeps the claimed attempt if a server changes it.
   In compatibility mode (`RequirePaperStartedAck=false`, null-attempt claim)
   the agent **omits `printAttemptId` entirely** from ACK and renew request
-  bodies; it never sends `"printAttemptId": null`. The backend must accept
+  bodies; it never sends `"printAttemptId": null` or the empty Guid
+  (`00000000-0000-0000-0000-000000000000`, treated as absent in compat and
+  rejected as missing in strict mode). The backend must accept
   the absent property for a compat/null-attempt claim (DTO property must be
   nullable/optional) and must reject an absent attempt for a strict claim
   that was issued a `printAttemptId`. In strict mode the agent always sends
@@ -156,8 +158,14 @@ printer byte**) → `Spooled` → `Printed`. Terminal/operator stages:
   unavailable, and the duplicate window is wider. Ambiguous null-attempt
   jobs never auto-reprint and cannot use retry-no-paper; the only exits are
   Return-to-server (local Superseded, then a fresh claim may print) or
-  Mark-printed. Any locally rejected claim is logged with reason +
-  rejected-claim counter and surfaced in status/tray, never silently dropped.
+  Mark-printed. Locally rejected claims are logged with reason and are
+  never silently dropped; real rejections also increment the
+  rejected-claim counter and surface in status/tray. The routine
+  `ambiguous-same-attempt` re-offer is the deliberate exception: it is
+  logged once per job with no counter and no tray signal (the Ambiguous
+  job itself is surfaced every poll), so the counter/tray signal keeps
+  meaning "not printing". Repeated `already-printed-locally` re-offers
+  while WhatsApp is pending are likewise de-duplicated after first signal.
 - **`PaperStarted` is idempotent** for the same job + `printAttemptId` +
   current lease: repeating it after ACK loss returns
   `200 {status:"Printing",paperStarted:true}` and creates no copy.

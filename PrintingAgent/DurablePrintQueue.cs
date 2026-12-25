@@ -89,6 +89,9 @@ namespace PrintingAgent
             if (IsCorrupt) { rejectionReason = "local-queue-corrupt"; return false; }
             if (job == null || job.Id == Guid.Empty)
             { rejectionReason = "invalid-job-id"; return false; }
+            if (AllowMissingPrintAttemptId &&
+                job.PrintAttemptId.HasValue && job.PrintAttemptId.Value == Guid.Empty)
+                job.PrintAttemptId = null; // Guid.Empty means absent in compat
             if (!AllowMissingPrintAttemptId &&
                 (!job.PrintAttemptId.HasValue || job.PrintAttemptId.Value == Guid.Empty))
             {

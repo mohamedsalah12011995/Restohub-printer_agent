@@ -50,8 +50,13 @@ namespace PrintingAgent
         public int RejectedClaimCount => Volatile.Read(ref _rejectedClaimCount);
         public string LastRejectedClaimReason { get; private set; }
         public string LastOperatorRefusalReason { get; private set; }
-        private readonly System.Collections.Generic.HashSet<string> _routineRejectionLogged =
-            new System.Collections.Generic.HashSet<string>();
+        // Bounded dedupe for routine claim re-offers (job|reason -> first
+        // signalled UTC). Capped so a long-running agent cannot grow it
+        // without limit; entries also expire after a day.
+        private readonly System.Collections.Generic.Dictionary<string, DateTime>
+            _routineRejectionLogged =
+                new System.Collections.Generic.Dictionary<string, DateTime>();
+        private const int MaxRoutineRejectionEntries = 512;
 
         public DurablePrintCoordinator(DurablePrintQueue queue, IDurablePrintApi api,
             Func<LocalPrintJob, DurableExecutionContext, Task<DurableExecutionResult>> execute,
@@ -92,19 +97,26 @@ namespace PrintingAgent
                         if (!_queue.TryUpsertClaimed(job, DateTime.UtcNow, out var reason))
                         {
                             LastRejectedClaimReason = reason;
-                            if (reason == "ambiguous-same-attempt")
+                            if (reason == "ambiguous-same-attempt" ||
+                                reason == "already-printed-locally")
                             {
-                                // Routine: server re-offers an Ambiguous job
-                                // every poll until operator resolution. This
-                                // is expected fencing, not "no printing":
-                                // log once per job, no counter, no tray signal,
-                                // so the real claim-rejected signal stays credible.
-                                lock (_routineRejectionLogged)
+                                // Routine re-offers: Ambiguous fencing every
+                                // poll, or a printed job awaiting WhatsApp.
+                                // Log once per job+reason; already-printed
+                                // signals counter/tray only on first sight,
+                                // ambiguous never does, so the real
+                                // claim-rejected signal stays credible.
+                                if (ShouldSignalRoutineRejection(job.Id, reason))
                                 {
-                                    if (_routineRejectionLogged.Add(job.Id.ToString()))
-                                        _log("DurablePrint", "Claim for Ambiguous job " + job.Id +
-                                            " (order " + job.OrderId + ") held locally pending operator " +
-                                            "Return/Mark-printed; further identical polls are not signalled.");
+                                    _log("DurablePrint", "Claim held locally: job=" +
+                                        job.Id + ", order=" + job.OrderId +
+                                        ", reason=" + reason +
+                                        "; further identical polls are not signalled.");
+                                    if (reason == "already-printed-locally")
+                                    {
+                                        Interlocked.Increment(ref _rejectedClaimCount);
+                                        _claimRejected?.Invoke(reason);
+                                    }
                                 }
                             }
                             else
@@ -135,17 +147,56 @@ namespace PrintingAgent
             finally { _gate.Release(); }
         }
 
+        private bool ShouldSignalRoutineRejection(Guid jobId, string reason)
+        {
+            lock (_routineRejectionLogged)
+            {
+                var now = DateTime.UtcNow;
+                foreach (var stale in _routineRejectionLogged
+                    .Where(x => now - x.Value > TimeSpan.FromDays(1))
+                    .Select(x => x.Key).ToList())
+                    _routineRejectionLogged.Remove(stale);
+                var key = jobId + "|" + reason;
+                if (_routineRejectionLogged.ContainsKey(key)) return false;
+                if (_routineRejectionLogged.Count >= MaxRoutineRejectionEntries)
+                {
+                    var oldest = _routineRejectionLogged
+                        .OrderBy(x => x.Value).First().Key;
+                    _routineRejectionLogged.Remove(oldest);
+                }
+                _routineRejectionLogged[key] = now;
+                return true;
+            }
+        }
+
         public async Task<bool> ResolveAmbiguousAsPrintedAsync(Guid jobId,
             string operatorName, string note, CancellationToken ct)
         {
-            if (!_queue.TryBeginOperatorResolution(jobId)) return false;
+            LastOperatorRefusalReason = null;
+            if (!_queue.TryBeginOperatorResolution(jobId))
+            {
+                LastOperatorRefusalReason =
+                    "Another operator action is already in progress for this job; wait and refresh.";
+                return false;
+            }
             try
             {
             var local = _queue.Get(jobId);
-            if (local == null || local.State != LocalPrintStates.Ambiguous) return false;
+            if (local == null || local.State != LocalPrintStates.Ambiguous)
+            { LastOperatorRefusalReason = "Selected job is not Ambiguous."; return false; }
+            try
+            {
             await _api.AckAsync(jobId, _queue.LeaseToken(local), "Printed",
                 "Operator confirmed printed: " + note, ct, local.Job.PrintAttemptId, true)
                 .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                LogAckFailure(local, "Printed", ex);
+                LastOperatorRefusalReason =
+                    "Mark-printed failed; job remains Ambiguous. Check connection/server and retry. " + ex.Message;
+                return false;
+            }
             if (!_queue.RecordOperatorResolution(jobId,
                 "MarkedPrintedBy:" + operatorName, note,
                 LocalPrintStates.PrintedAcked, DateTime.UtcNow, _sendWhatsApp != null))
@@ -162,13 +213,22 @@ namespace PrintingAgent
             string operatorName, string note, CancellationToken ct,
             bool confirmDuplicateRisk = false)
         {
-            if (!_queue.TryBeginOperatorResolution(jobId)) return false;
+            LastOperatorRefusalReason = null;
+            if (!_queue.TryBeginOperatorResolution(jobId))
+            {
+                LastOperatorRefusalReason =
+                    "Another operator action is already in progress for this job; wait and refresh.";
+                return false;
+            }
             try
             {
             var local = _queue.Get(jobId);
-            if (local == null || local.State != LocalPrintStates.Ambiguous) return false;
+            if (local == null || local.State != LocalPrintStates.Ambiguous)
+            { LastOperatorRefusalReason = "Selected job is not Ambiguous."; return false; }
             if (local.PaperBytesWritten && !confirmDuplicateRisk)
             {
+                LastOperatorRefusalReason =
+                    "Paper bytes may have been written; explicit duplicate-risk confirmation is required.";
                 _log("DurablePrint", "Return Ambiguous refused for job " + jobId +
                     ": paper bytes may have been written; explicit duplicate-risk confirmation required.");
                 return false;
@@ -178,10 +238,21 @@ namespace PrintingAgent
                     " [DUPLICATE-RISK CONFIRMED: paper bytes YES, operator explicitly returned for reissue]";
             // Server contract: Returned is an explicit operator decision that
             // paper did not exit / may be reissued as a new print attempt.
-            await _api.AckAsync(jobId, _queue.LeaseToken(local), "Returned",
-                "Operator returned ambiguous job: " + note, ct, local.Job.PrintAttemptId,
-                local.PaperBytesWritten)
-                .ConfigureAwait(false);
+            try
+            {
+                await _api.AckAsync(jobId, _queue.LeaseToken(local), "Returned",
+                    "Operator returned ambiguous job: " + note, ct, local.Job.PrintAttemptId,
+                    local.PaperBytesWritten)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                LogAckFailure(local, "Returned", ex);
+                LastOperatorRefusalReason =
+                    "Return to server failed; job remains Ambiguous and was not reissued. " +
+                    "Check connection/server and retry Return. " + ex.Message;
+                return false;
+            }
             return _queue.RecordOperatorResolution(jobId,
                 "ReturnedToServerBy:" + operatorName, note,
                 LocalPrintStates.Superseded, DateTime.UtcNow, false);
@@ -193,7 +264,13 @@ namespace PrintingAgent
         public async Task<bool> RetryAmbiguousNoPaperAsync(Guid jobId,
             string operatorName, string note, CancellationToken ct)
         {
-            if (!_queue.TryBeginOperatorResolution(jobId)) return false;
+            LastOperatorRefusalReason = null;
+            if (!_queue.TryBeginOperatorResolution(jobId))
+            {
+                LastOperatorRefusalReason =
+                    "Another operator action is already in progress for this job; wait and refresh.";
+                return false;
+            }
             try
             {
             var local = _queue.Get(jobId);
@@ -536,6 +613,7 @@ namespace PrintingAgent
             }
             catch (DurablePrintApiException ex) when (ex.IsConflict)
             {
+                LogAckFailure(local, "Printed", ex);
                 // Paper already exited but lease was reclaimed. Keep visible;
                 // never reprint automatically.
                 _queue.Transition(local.Job.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow,
@@ -544,6 +622,7 @@ namespace PrintingAgent
             }
             catch (Exception ex)
             {
+                LogAckFailure(local, "Printed", ex);
                 _queue.Transition(local.Job.Id, LocalPrintStates.PrintedPendingAck, DateTime.UtcNow,
                     "Printed ACK pending: " + ex.Message, DateTime.UtcNow.AddSeconds(15),
                     local.WhatsAppPending);

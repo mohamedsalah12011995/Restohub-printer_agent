@@ -103,23 +103,64 @@ namespace PrintingAgent
             return value;
         }
 
+        public const long MaxLogBytes = 5 * 1024 * 1024;
+        public const int MaxRotatedFiles = 5;
+        public const int RetentionDays = 14;
+
         public static void Write(string source, string message)
         {
             try
             {
-                lock (Gate)
-                {
-                    Directory.CreateDirectory(Path.GetDirectoryName(LogPath));
-                    var line = JsonConvert.SerializeObject(new
-                    {
-                        tsUtc = DateTime.UtcNow,
-                        source,
-                        message = Redact(message)
-                    });
-                    File.AppendAllText(LogPath, line + Environment.NewLine);
-                }
+                lock (Gate) WriteTo(LogPath, source, message,
+                    MaxLogBytes, MaxRotatedFiles, RetentionDays);
             }
             catch { /* logging must never break printing */ }
+        }
+
+        /// <summary>Bounded append: rotate at maxBytes, keep a few backups,
+        /// prune old daily files. Separated for behavioral tests.</summary>
+        public static void WriteTo(string path, string source, string message,
+            long maxBytes, int maxRotatedFiles, int retentionDays)
+        {
+            var directory = Path.GetDirectoryName(path);
+            Directory.CreateDirectory(directory);
+            RotateIfNeeded(path, maxBytes, maxRotatedFiles);
+            var line = JsonConvert.SerializeObject(new
+            {
+                tsUtc = DateTime.UtcNow,
+                source,
+                message = Redact(message)
+            });
+            File.AppendAllText(path, line + Environment.NewLine);
+            PruneOldLogs(directory, retentionDays);
+        }
+
+        private static void RotateIfNeeded(string path, long maxBytes, int keep)
+        {
+            if (maxBytes <= 0 || keep <= 0 || !File.Exists(path) ||
+                new FileInfo(path).Length < maxBytes) return;
+            var oldest = path + "." + keep;
+            if (File.Exists(oldest)) File.Delete(oldest);
+            for (var i = keep - 1; i >= 1; i--)
+            {
+                var from = path + "." + i;
+                if (File.Exists(from)) File.Move(from, path + "." + (i + 1));
+            }
+            File.Move(path, path + ".1");
+        }
+
+        private static void PruneOldLogs(string directory, int retentionDays)
+        {
+            if (retentionDays <= 0 || !Directory.Exists(directory)) return;
+            var cutoff = DateTime.UtcNow.AddDays(-retentionDays);
+            foreach (var file in Directory.GetFiles(directory, "agent-*.jsonl*"))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(file) < cutoff) File.Delete(file);
+                }
+                catch { /* best effort; logging must never break printing */ }
+            }
         }
     }
 
