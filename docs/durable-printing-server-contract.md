@@ -78,6 +78,9 @@ Response `200`:
   the lease token; if it does, the old token is invalid immediately and
   the agent stores/uses only the latest token for subsequent ACK/renew.
   ACK responses may likewise rotate by returning `leaseToken`.
+  Renew/ACK **must not change `printAttemptId`**; the response attempt, if
+  present, must equal the claimed attempt. The agent logs a contract
+  violation and keeps the claimed attempt if a server changes it.
   Stale lease/attempt = **409**, no mutation.
 - **Max attempts: 5** automatic attempts. `Failed` (no byte written) uses
   backoff **5s, 15s, 30s, 60s**, then the job becomes `DeadLetter`.
@@ -118,8 +121,12 @@ An **unknown stage must be rejected** (400) with no mutation; it must
 never be treated as accepted. This is the deployment trap for an old
 backend that does not know `PaperStarted`. When a `Failed` ACK exhausts attempts the
 server returns `{ "id": "11111111-1111-1111-1111-111111111111", "status": "DeadLetter", "serverTimeUtc": … }`.
-The agent does not retry it and retains the local DeadLetter record for
-30 days for audit, then prunes it; unresolved Ambiguous is never pruned.
+The agent does not retry it. Local retention: `DeadLetter` 30 days;
+`Failed`, `Superseded`, and `PrintedAcked` without pending WhatsApp 7 days;
+unresolved `Ambiguous` is never pruned. Pruning a terminal local record
+also deletes its local operator-resolution/audit note (including a Return
+audit on a Superseded record), so the server must retain the authoritative
+attempt/operator audit history.
 
 Stages in order: `Received` → `Printing` (`paperStarted=false`) →
 **`PaperStarted`** (`paperStarted=true`, sent from inside the agent's
@@ -163,6 +170,10 @@ printer byte**) → `Spooled` → `Printed`. Terminal/operator stages:
   attempt). It must not create a duplicate job row for the same copy.
 - Operator mark-printed uses `Printed` with saved lease/attempt + audit
   note. Stale lease ⇒ 409, job stays Ambiguous, never auto-reprints.
+- Operator Return when `paperBytesWritten=true` requires a second explicit
+  duplicate-risk confirmation in the agent UI; without it the agent refuses
+  locally and sends no `Returned` ACK. With it, the audit note records
+  `DUPLICATE-RISK CONFIRMED`.
 - Operator **retry-no-paper** (Ambiguous with `paperBytesWritten=false`,
   including marker-only ACK failure) is an agent-local audited action:
   per-job in-flight gate, renew lease first (409 ⇒ stays Ambiguous),
@@ -238,10 +249,14 @@ Therefore the server is the fence:
 
 Durable WhatsApp is sent only after Printed ACK with a stable
 `Idempotency-Key` header and `IdempotencyKey` form field:
-`restohub-whatsapp:{jobId}:{printAttemptId}`, persisted locally before
-sending. The backend/WhatsApp endpoint **must deduplicate** this key and
-return the original result on repeat. If it ignores the key, a crash after
-provider acceptance but before local MarkSent can still duplicate.
+`restohub-whatsapp:{jobId}:{printAttemptId|null-attempt}:recipient-{hash}`,
+persisted locally before sending. The key scope is **per recipient**: the
+hash is a truncated SHA-256 of the recipient number (no phone plaintext in
+the key/queue), so the same job/attempt to a different recipient is a
+different key and must not be deduplicated away. The backend/WhatsApp
+endpoint **must deduplicate** this exact key and return the original result
+on repeat. If it ignores the key, a crash after provider acceptance but
+before local MarkSent can still duplicate.
 
 ## Idempotency and copies
 
@@ -282,4 +297,7 @@ provider acceptance but before local MarkSent can still duplicate.
     then fails ACK/renew, new token succeeds.
 18. Claim never returns null/empty `printAttemptId`; agent rejection is
     covered by its harness.
-19. WhatsApp endpoint deduplicates `Idempotency-Key` across repeat sends.
+19. WhatsApp endpoint deduplicates the recipient-scoped `Idempotency-Key`
+    across repeat sends to the same recipient, but does not suppress the
+    same job/attempt sent to a different recipient.
+20. Renew/ACK responses never change `printAttemptId` for a claimed attempt.

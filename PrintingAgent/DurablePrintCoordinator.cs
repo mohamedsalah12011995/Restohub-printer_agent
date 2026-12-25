@@ -138,13 +138,23 @@ namespace PrintingAgent
         }
 
         public async Task<bool> ReturnAmbiguousToServerAsync(Guid jobId,
-            string operatorName, string note, CancellationToken ct)
+            string operatorName, string note, CancellationToken ct,
+            bool confirmDuplicateRisk = false)
         {
             if (!_queue.TryBeginOperatorResolution(jobId)) return false;
             try
             {
             var local = _queue.Get(jobId);
             if (local == null || local.State != LocalPrintStates.Ambiguous) return false;
+            if (local.PaperBytesWritten && !confirmDuplicateRisk)
+            {
+                _log("DurablePrint", "Return Ambiguous refused for job " + jobId +
+                    ": paper bytes may have been written; explicit duplicate-risk confirmation required.");
+                return false;
+            }
+            if (local.PaperBytesWritten)
+                note = (note ?? string.Empty) +
+                    " [DUPLICATE-RISK CONFIRMED: paper bytes YES, operator explicitly returned for reissue]";
             // Server contract: Returned is an explicit operator decision that
             // paper did not exit / may be reissued as a new print attempt.
             await _api.AckAsync(jobId, _queue.LeaseToken(local), "Returned",
@@ -396,6 +406,10 @@ namespace PrintingAgent
         {
             var response = await _api.AckAsync(local.Job.Id, _queue.LeaseToken(local),
                 stage, error, ct, local.Job.PrintAttemptId, paperStarted).ConfigureAwait(false);
+            if (response?.PrintAttemptId.HasValue == true &&
+                response.PrintAttemptId != local.Job.PrintAttemptId)
+                _log("DurablePrint", "Contract violation: ACK response changed printAttemptId for job " +
+                    local.Job.Id + "; keeping claimed attempt.");
             if (response != null && !string.IsNullOrEmpty(response.LeaseToken))
             {
                 response.Id = local.Job.Id;
@@ -429,6 +443,10 @@ namespace PrintingAgent
                         executeCts.Token).ConfigureAwait(false);
                     if (renewed != null)
                     {
+                        if (renewed.PrintAttemptId.HasValue &&
+                            renewed.PrintAttemptId != local.Job.PrintAttemptId)
+                            _log("DurablePrint", "Contract violation: renew changed printAttemptId for job " +
+                                local.Job.Id + "; keeping claimed attempt.");
                         if (renewed.ServerTimeUtc.HasValue)
                             _serverClock.Update(renewed.ServerTimeUtc.Value, DateTime.UtcNow);
                         _queue.UpdateLease(renewed);

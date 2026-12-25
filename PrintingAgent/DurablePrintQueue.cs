@@ -332,20 +332,39 @@ namespace PrintingAgent
             }
         }
 
-        public string EnsureWhatsAppIdempotencyKey(Guid jobId, DateTime nowUtc)
+        public string EnsureWhatsAppIdempotencyKey(Guid jobId, DateTime nowUtc,
+            string recipient = null)
         {
             lock (_gate)
             {
                 var job = _jobs.FirstOrDefault(j => j.Job.Id == jobId);
                 if (job == null) return null;
-                if (string.IsNullOrEmpty(job.WhatsAppIdempotencyKey))
+                var recipientScope = string.IsNullOrWhiteSpace(recipient)
+                    ? null : RecipientScope(recipient);
+                var desired = "restohub-whatsapp:" + job.Job.Id + ":" +
+                    (job.Job.PrintAttemptId?.ToString() ?? "null-attempt") +
+                    (recipientScope == null ? string.Empty : ":" + recipientScope);
+                // A recipient-scoped key replaces the generic pre-send key
+                // before Main sends; thereafter it is stable across restart.
+                if (string.IsNullOrEmpty(job.WhatsAppIdempotencyKey) ||
+                    (recipientScope != null && job.WhatsAppIdempotencyKey != desired))
                 {
-                    job.WhatsAppIdempotencyKey = "restohub-whatsapp:" + job.Job.Id +
-                        ":" + job.Job.PrintAttemptId;
+                    job.WhatsAppIdempotencyKey = desired;
                     job.UpdatedAtUtc = nowUtc;
                     Save(); // persisted before any WhatsApp send attempt
                 }
                 return job.WhatsAppIdempotencyKey;
+            }
+        }
+
+        private static string RecipientScope(string recipient)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                var hash = sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(
+                    recipient.Trim()));
+                return "recipient-" + BitConverter.ToString(hash, 0, 8)
+                    .Replace("-", string.Empty).ToLowerInvariant();
             }
         }
 
