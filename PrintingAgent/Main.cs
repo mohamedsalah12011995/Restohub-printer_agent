@@ -279,6 +279,8 @@ namespace PrintingAgent
             });
             if (string.IsNullOrWhiteSpace(code)) return false;
             var paired = await _durableClient.PairAsync(code, Environment.MachineName, CancellationToken.None);
+            if (paired?.ServerTimeUtc.HasValue == true)
+                _serverClock.Update(paired.ServerTimeUtc.Value, DateTime.UtcNow);
             // Re-pair replaces the DPAPI credential; the local queue is untouched.
             DeviceCredentialStore.Save(paired);
             _printDevice = DeviceCredentialStore.Load();
@@ -420,13 +422,18 @@ namespace PrintingAgent
             if (records.Count == 0)
                 return DurableExecutionResult.Failed("No print record matches job printer " + local.Job.PrinterId);
             var whatsAppPending = false;
+            var recordKeys = DurableRecordKeys.ForRecords(local,
+                records.Select(record => new DurableRecordDescriptor
+                {
+                    PrinterKey = record.Printer.Id?.ToString() ?? record.Printer.IPAddress,
+                    IsDefault = record.Printer.IsDefault == true,
+                    OrderId = local.Job.OrderId,
+                    ItemIds = record.PrintData.OrderItems?.Select(x => x.Id).ToList()
+                }));
             for (var recordIndex = 0; recordIndex < records.Count; recordIndex++)
             {
                 var record = records[recordIndex];
-                var recordKey = DurableRecordKey.For(local, recordIndex,
-                    record.Printer.Id?.ToString() ?? record.Printer.IPAddress,
-                    record.Printer.IsDefault == true, local.Job.OrderId,
-                    record.PrintData.OrderItems?.Select(x => x.Id));
+                var recordKey = recordKeys[recordIndex];
                 if (_durableQueue.IsRecordCompleted(local.Job.Id, recordKey))
                 {
                     if (record.Printer.IsDefault == true && !string.IsNullOrEmpty(record.PrintData.CustomerPhone))

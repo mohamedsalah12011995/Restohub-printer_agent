@@ -124,6 +124,7 @@ internal static class Program
         await CheckLeaseTokenRotationAsync();
         await CheckWhatsAppIdempotencyAndConnectTimeoutAsync();
         await CheckThreadSafeStoresAndLoopSupervisorAsync();
+        await CheckPaperStartedHttpBeforeWireAndRecordCallSiteAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -224,7 +225,7 @@ internal static class Program
             if (LastUrl.EndsWith("/claim"))
                 return Json("{\"jobs\":[{\"id\":\"" + Guid.NewGuid() + "\",\"orderId\":5,\"leaseToken\":\"lease-1\",\"idempotencyKey\":\"k\"}]}");
             if (LastUrl.EndsWith("/devices/pair"))
-                return Json("{\"deviceId\":\"" + Guid.NewGuid() + "\",\"deviceCredential\":\"cred-1\",\"companyId\":1,\"branchId\":2,\"allowedPrinterIds\":[3],\"allowedDepartmentIds\":[]}");
+                return Json("{\"deviceId\":\"" + Guid.NewGuid() + "\",\"deviceCredential\":\"cred-1\",\"companyId\":1,\"branchId\":2,\"allowedPrinterIds\":[3],\"allowedDepartmentIds\":[],\"serverTimeUtc\":\"2026-12-25T00:00:00Z\"}");
             return Json("{\"serverTimeUtc\":\"2026-12-25T00:00:00Z\",\"pendingCount\":2,\"branchId\":2}");
         }
         private static HttpResponseMessage Json(string body) => new HttpResponseMessage(HttpStatusCode.OK)
@@ -248,7 +249,7 @@ internal static class Program
         Check(handler.LastBody.Contains(attempt.ToString()) && handler.LastBody.Contains("\"paperStarted\":true"),
             "ACK contract carries printAttemptId and paperStarted");
         var paired = await client.PairAsync("1234-5678", "PC", CancellationToken.None);
-        Check(paired.DeviceCredential == "cred-1" && handler.LastAuth == null &&
+        Check(paired.DeviceCredential == "cred-1" && paired.ServerTimeUtc.HasValue && handler.LastAuth == null &&
               handler.LastBody.Contains("agent-code") && !handler.LastBody.Contains("device-cred"),
             "pairing is anonymous by pairing code and returns credential once");
         var stored = JsonConvert.SerializeObject(new StoredPrintDevice
@@ -261,7 +262,7 @@ internal static class Program
     private sealed class FakeApi : IDurablePrintApi
     {
         public DurablePrintJob NextJob; public int ClaimCalls; public int PrintedAckFailures;
-        public bool ConflictOnReceived; public Guid PoisonJobId; public bool ConflictOnPrinted; public bool ConflictOnPaperStarted; public HttpStatusCode? PaperStartedFailure; public int PaperStartedFailures; public int RenewDelayMs; public bool RotateLease; public System.Collections.Generic.List<string> AckTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<string> RenewTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<bool> PaperStartedValues = new System.Collections.Generic.List<bool>(); public System.Collections.Generic.List<string> Stages =
+        public bool ConflictOnReceived; public Guid PoisonJobId; public bool ConflictOnPrinted; public bool ConflictOnPaperStarted; public HttpStatusCode? PaperStartedFailure; public int PaperStartedFailures; public int RenewDelayMs; public Action OnPaperStarted; public bool RotateLease; public System.Collections.Generic.List<string> AckTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<string> RenewTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<bool> PaperStartedValues = new System.Collections.Generic.List<bool>(); public System.Collections.Generic.List<string> Stages =
             new System.Collections.Generic.List<string>();
         public Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct)
         {
@@ -273,6 +274,7 @@ internal static class Program
         public Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage, string error, CancellationToken ct, Guid? printAttemptId = null, bool paperStarted = false)
         {
             Stages.Add(stage); PaperStartedValues.Add(paperStarted); AckTokens.Add(leaseToken);
+            if (stage == "PaperStarted") OnPaperStarted?.Invoke();
             if (stage == "Received" && jobId == PoisonJobId)
                 throw new InvalidOperationException("poison job");
             if (stage == "PaperStarted" && ConflictOnPaperStarted)
@@ -1077,6 +1079,61 @@ internal static class Program
             ex => logged = ex);
         Check(!safe && logged != null,
             "N10 async-void UI chain failures are logged, not unhandled crashes");
+    }
+
+
+    private static async Task CheckPaperStartedHttpBeforeWireAndRecordCallSiteAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-wire-order-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var sequence = 0; var ackSequence = 0; var byteSequence = 0;
+        var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.IPv6Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        var server = Task.Run(async () =>
+        {
+            using (var client = await listener.AcceptTcpClientAsync())
+            using (var stream = client.GetStream())
+            {
+                var buffer = new byte[64];
+                var read = await stream.ReadAsync(buffer, 0, buffer.Length);
+                if (read > 0) byteSequence = Interlocked.Increment(ref sequence);
+                while (await stream.ReadAsync(buffer, 0, buffer.Length) > 0) { }
+            }
+        });
+        try
+        {
+            var api = new FakeApi { NextJob = NewJob(1100),
+                OnPaperStarted = () => ackSequence = Interlocked.Increment(ref sequence) };
+            var queue = new DurablePrintQueue(Path.Combine(dir, "q.json"));
+            var coordinator = new DurablePrintCoordinator(queue, api,
+                async (j, context) =>
+                {
+                    var outcome = await TcpPrinterTransport.SendAsync("::1", port,
+                        new[] { new byte[] { 10, 20 } }, TimeSpan.FromSeconds(5),
+                        context.CancellationToken, context.MarkPaperStarted,
+                        TimeSpan.FromSeconds(2));
+                    return outcome == NetworkPrintOutcome.Printed
+                        ? DurableExecutionResult.Printed(false)
+                        : DurableExecutionResult.Ambiguous("wire failed");
+                });
+            await coordinator.ReconcileAsync(CancellationToken.None);
+            await server;
+            Check(ackSequence > 0 && byteSequence > ackSequence && queue.Snapshot().Count == 0,
+                "PaperStarted HTTP ACK completes before first byte on real TCP wire");
+
+            var local = new LocalPrintJob { Job = NewJob(1101) };
+            var keys = DurableRecordKeys.ForRecords(local, new[]
+            {
+                new DurableRecordDescriptor { PrinterKey = "3", IsDefault = false,
+                    OrderId = 1101, ItemIds = new System.Collections.Generic.List<int> { 1, 2 } },
+                new DurableRecordDescriptor { PrinterKey = "3", IsDefault = false,
+                    OrderId = 1101, ItemIds = new System.Collections.Generic.List<int> { 1, 2 } }
+            });
+            Check(keys.Count == 2 && keys[0] != keys[1],
+                "N12 record call-site keys differ for two same-printer/category records");
+        }
+        finally { listener.Stop(); Directory.Delete(dir, true); }
     }
 
     private sealed class TestHub : Hub

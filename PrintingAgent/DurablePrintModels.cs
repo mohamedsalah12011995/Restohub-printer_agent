@@ -57,6 +57,7 @@ namespace PrintingAgent
         public int BranchId { get; set; }
         public List<int> AllowedPrinterIds { get; set; } = new List<int>();
         public List<int> AllowedDepartmentIds { get; set; } = new List<int>();
+        public DateTime? ServerTimeUtc { get; set; }
     }
 
     public static class LocalPrintStates
