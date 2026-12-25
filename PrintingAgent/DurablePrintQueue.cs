@@ -166,6 +166,21 @@ namespace PrintingAgent
             }
         }
 
+        public void UpdateLease(DurablePrintJob renewed)
+        {
+            if (renewed == null || renewed.Id == Guid.Empty) return;
+            lock (_gate)
+            {
+                var job = _jobs.FirstOrDefault(j => j.Job.Id == renewed.Id);
+                if (job == null) return;
+                job.Job.LeaseExpiresAtUtc = renewed.LeaseExpiresAtUtc;
+                if (!string.IsNullOrEmpty(renewed.LeaseToken))
+                    job.ProtectedLeaseToken = Protect(renewed.LeaseToken);
+                job.UpdatedAtUtc = DateTime.UtcNow;
+                Save();
+            }
+        }
+
         public string LeaseToken(LocalPrintJob job)
         {
             if (job == null || string.IsNullOrEmpty(job.ProtectedLeaseToken)) return null;

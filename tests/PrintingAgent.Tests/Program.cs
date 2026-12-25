@@ -90,6 +90,7 @@ internal static class Program
         Check(wakeup.OrderId == 7 && wakeup.Version == 1, "PrintJobWakeup payload parses");
         await CheckUnauthorizedPreservesQueueAsync();
         await CheckCorruptQueueAndOperatorAsync();
+        await CheckSocketTimeoutAndLeaseRenewalAsync();
         var progressDir = Path.Combine(Path.GetTempPath(), "restohub-progress-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(progressDir);
         var progressPath = Path.Combine(progressDir, "q.json");
@@ -259,8 +260,16 @@ internal static class Program
             { PrintedAckFailures--; throw new Exception("network down"); }
             return Task.FromResult(new DurablePrintJob { Id = jobId, Status = stage == "Failed" ? "Failed" : "Printing" });
         }
+        public int RenewCalls;
         public Task<PrintHeartbeatResponse> HeartbeatAsync(object statuses, CancellationToken ct) =>
             Task.FromResult(new PrintHeartbeatResponse());
+        public Task<DurablePrintJob> RenewLeaseAsync(Guid jobId, string leaseToken,
+            Guid? printAttemptId, CancellationToken ct)
+        {
+            RenewCalls++;
+            return Task.FromResult(new DurablePrintJob { Id = jobId, LeaseToken = leaseToken,
+                LeaseExpiresAtUtc = DateTime.UtcNow.AddMinutes(5), PrintAttemptId = printAttemptId });
+        }
     }
 
     private static DurablePrintJob NewJob(int order) => new DurablePrintJob
@@ -356,6 +365,9 @@ internal static class Program
             throw new DurablePrintApiException(HttpStatusCode.Unauthorized, "device revoked");
         public Task<PrintHeartbeatResponse> HeartbeatAsync(object statuses, CancellationToken ct) =>
             throw new DurablePrintApiException(HttpStatusCode.Unauthorized, "device revoked");
+        public Task<DurablePrintJob> RenewLeaseAsync(Guid jobId, string leaseToken,
+            Guid? printAttemptId, CancellationToken ct) =>
+            throw new DurablePrintApiException(HttpStatusCode.Unauthorized, "device revoked");
     }
 
     private static async Task CheckUnauthorizedPreservesQueueAsync()
@@ -427,6 +439,42 @@ internal static class Program
               api.Stages.Contains("Printed") &&
               queue.Snapshot().All(j => j.Job.Id != printedJob.Id),
             "operator can mark Ambiguous job printed without reprinting");
+        Directory.Delete(dir, true);
+    }
+
+    private static async Task CheckSocketTimeoutAndLeaseRenewalAsync()
+    {
+        var marker = false;
+        var writes = 0;
+        using (var stream = new MemoryStream())
+        {
+            var outcome = await PrinterSocketWriter.WritePagesAsync(stream,
+                new[] { new byte[] { 1 }, new byte[] { 2 } },
+                TimeSpan.FromMilliseconds(100), CancellationToken.None,
+                () => marker = true,
+                async (s, bytes, ct) =>
+                {
+                    writes++;
+                    if (writes > 1) await Task.Delay(Timeout.Infinite, ct);
+                });
+            Check(marker && outcome == NetworkPrintOutcome.AmbiguousAfterPaper,
+                "socket hang after paper starts times out as Ambiguous");
+        }
+
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-renew-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var queue = new DurablePrintQueue(Path.Combine(dir, "q.json"));
+        var api = new FakeApi { NextJob = NewJob(300) };
+        var coordinator = new DurablePrintCoordinator(queue, api,
+            async (job, context) =>
+            {
+                context.MarkPaperStarted();
+                await Task.Delay(260, context.CancellationToken);
+                return DurableExecutionResult.Printed(false);
+            }, null, null, TimeSpan.FromMilliseconds(50));
+        await coordinator.ReconcileAsync(CancellationToken.None);
+        Check(api.RenewCalls >= 2 && queue.Snapshot().Count == 0,
+            "lease is renewed during a long print");
         Directory.Delete(dir, true);
     }
 

@@ -31,6 +31,8 @@ namespace PrintingAgent
                 RequirePath(errors, setting.PrintJobsAPI, "PrintJobsAPI");
                 if (setting.DurablePollSeconds < 5 || setting.DurablePollSeconds > 120)
                     errors.Add("DurablePollSeconds must be between 5 and 120.");
+                if (setting.PrinterWriteTimeoutSeconds < 1 || setting.PrinterWriteTimeoutSeconds > 120)
+                    errors.Add("PrinterWriteTimeoutSeconds must be between 1 and 120.");
             }
             return errors;
         }
