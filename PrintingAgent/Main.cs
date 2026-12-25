@@ -157,13 +157,19 @@ namespace PrintingAgent
                 if (_cts == null || _cts.IsCancellationRequested)
                     _cts = new CancellationTokenSource();
 
-                var workers = WorkerRunner.RunBothAsync(
-                    () => StartPrintingWorker(_cts.Token),
-                    () => StartUnPrintingWorker(_cts.Token));
                 if (Setting.DurableJobsEnabled)
-                    await Task.WhenAll(workers, DurablePollLoopAsync(_cts.Token), DurableHeartbeatLoopAsync(_cts.Token));
+                {
+                    // Legacy workers/PrintTest have no lease or ACK and must
+                    // never run beside durable claim printing.
+                    await Task.WhenAll(DurablePollLoopAsync(_cts.Token),
+                        DurableHeartbeatLoopAsync(_cts.Token));
+                }
                 else
-                    await workers;
+                {
+                    await WorkerRunner.RunBothAsync(
+                        () => StartPrintingWorker(_cts.Token),
+                        () => StartUnPrintingWorker(_cts.Token));
+                }
             }
             catch (OperationCanceledException)
             {
@@ -186,6 +192,7 @@ namespace PrintingAgent
 
         private async Task EnqueuePrintAsync(int orderId)
         {
+            if (!DurableModePolicy.ShouldHandleLegacyPrint(Setting.DurableJobsEnabled)) return;
             if (!_printDedupe.TryAccept(orderId, DateTimeOffset.UtcNow))
             {
                 logs.Add(new LogEx("Print", $"Duplicate Print ignored for order #{orderId}", DateTime.Now));
@@ -451,6 +458,7 @@ namespace PrintingAgent
         //  public bool PausePrinting { get; set; }
         async Task StartPrintingWorker(CancellationToken token)
         {
+            if (!DurableModePolicy.ShouldRunLegacyWorkers(Setting.DurableJobsEnabled)) return;
             while (await _printChannel.Reader.WaitToReadAsync(token))
             {
                 while (_printChannel.Reader.TryRead(out var order))
@@ -466,6 +474,7 @@ namespace PrintingAgent
 
         async Task StartUnPrintingWorker(CancellationToken token)
         {
+            if (!DurableModePolicy.ShouldRunLegacyWorkers(Setting.DurableJobsEnabled)) return;
             while (await _UnPrintChannel.Reader.WaitToReadAsync(token))
             {
                 while (_UnPrintChannel.Reader.TryRead(out var order))
