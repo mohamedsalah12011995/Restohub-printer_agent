@@ -125,6 +125,10 @@ namespace PrintingAgent
         }
 
 
+        /// <summary>TCP reachability probe only; it does not prove paper state.</summary>
+        public static Task<bool> ProbeAsync(string ip, int port) =>
+            new NetworkRDLCPrinter(ip, port).IsPrinterActiveAsync(ip, port);
+
         private async Task<bool> IsPrinterActiveAsync(string ip, int port)
         {
             try

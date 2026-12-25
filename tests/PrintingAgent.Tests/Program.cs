@@ -80,6 +80,15 @@ internal static class Program
         var redacted = AgentLog.Redact("Bearer abc.def token=secret {\"deviceCredential\":\"cred\"}");
         Check(!redacted.Contains("abc.def") && !redacted.Contains("secret") && !redacted.Contains("cred"),
             "structured log redacts bearer/token/device credential");
+        Check(DurableModePolicy.ShouldHandleLegacyPrint(false) &&
+              !DurableModePolicy.ShouldHandleLegacyPrint(true) &&
+              DurableModePolicy.ShouldHandleWakeup(true) &&
+              !DurableModePolicy.ShouldHandleWakeup(false),
+            "legacy and durable events are mutually exclusive");
+        var wakeup = JsonConvert.DeserializeObject<PrintJobWakeup>(
+            "{\"jobId\":\"" + Guid.NewGuid() + "\",\"orderId\":7,\"version\":1}");
+        Check(wakeup.OrderId == 7 && wakeup.Version == 1, "PrintJobWakeup payload parses");
+        await CheckUnauthorizedPreservesQueueAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -274,6 +283,33 @@ internal static class Program
         Check(offlineQueue.Snapshot().Single().State == LocalPrintStates.Failed &&
               offlineApi.Stages.Contains("Failed"),
             "offline printer sends Failed ACK for backend backoff/dead-letter");
+        Directory.Delete(dir, true);
+    }
+
+    private sealed class UnauthorizedApi : IDurablePrintApi
+    {
+        public Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct) =>
+            throw new DurablePrintApiException(HttpStatusCode.Unauthorized, "device revoked");
+        public Task<DurablePrintJob> AckAsync(Guid id, string lease, string stage, string error, CancellationToken ct) =>
+            throw new DurablePrintApiException(HttpStatusCode.Unauthorized, "device revoked");
+        public Task<PrintHeartbeatResponse> HeartbeatAsync(object statuses, CancellationToken ct) =>
+            throw new DurablePrintApiException(HttpStatusCode.Unauthorized, "device revoked");
+    }
+
+    private static async Task CheckUnauthorizedPreservesQueueAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-401-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var queue = new DurablePrintQueue(Path.Combine(dir, "q.json"));
+        var job = NewJob(99); queue.UpsertClaimed(job, DateTime.UtcNow);
+        queue.Transition(job.Id, LocalPrintStates.PrintedPendingAck, DateTime.UtcNow);
+        var coordinator = new DurablePrintCoordinator(queue, new UnauthorizedApi(),
+            (j, ct) => Task.FromResult(DurableExecutionResult.Printed(false)));
+        var unauthorized = false;
+        try { await coordinator.ReconcileAsync(CancellationToken.None); }
+        catch (DurablePrintApiException ex) { unauthorized = ex.IsUnauthorized; }
+        Check(unauthorized && queue.Snapshot().Count == 1,
+            "401/device revoke surfaces and preserves local queue");
         Directory.Delete(dir, true);
     }
 

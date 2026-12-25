@@ -6,6 +6,12 @@ using System.Text.RegularExpressions;
 
 namespace PrintingAgent
 {
+    public static class DurableModePolicy
+    {
+        public static bool ShouldHandleLegacyPrint(bool durableEnabled) => !durableEnabled;
+        public static bool ShouldHandleWakeup(bool durableEnabled) => durableEnabled;
+    }
+
     public static class SettingsValidator
     {
         public static List<string> Validate(Setting setting)
