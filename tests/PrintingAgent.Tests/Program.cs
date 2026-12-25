@@ -5,6 +5,9 @@ using System;
 using System.Threading.Tasks;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Threading;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.TestHost;
@@ -68,6 +71,7 @@ internal static class Program
             "printer retry backoff increases and is capped");
 
         CheckDurableQueue();
+        await CheckDurableClientAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -155,6 +159,45 @@ internal static class Program
               afterCrash.Due(now).Count == 0,
             "restart during Printing becomes Ambiguous and is not auto-reprinted");
         Directory.Delete(dir, true);
+    }
+
+    private sealed class FakeHandler : HttpMessageHandler
+    {
+        public string LastBody; public string LastAuth; public string LastUrl;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            LastUrl = request.RequestUri.ToString();
+            LastAuth = request.Headers.Authorization?.ToString();
+            LastBody = await request.Content.ReadAsStringAsync();
+            if (LastUrl.EndsWith("/claim"))
+                return Json("{\"jobs\":[{\"id\":\"" + Guid.NewGuid() + "\",\"orderId\":5,\"leaseToken\":\"lease-1\",\"idempotencyKey\":\"k\"}]}");
+            if (LastUrl.EndsWith("/devices/pair"))
+                return Json("{\"deviceId\":\"" + Guid.NewGuid() + "\",\"deviceCredential\":\"cred-1\",\"companyId\":1,\"branchId\":2,\"allowedPrinterIds\":[3],\"allowedDepartmentIds\":[]}");
+            return Json("{\"serverTimeUtc\":\"2026-12-25T00:00:00Z\",\"pendingCount\":2,\"branchId\":2}");
+        }
+        private static HttpResponseMessage Json(string body) => new HttpResponseMessage(HttpStatusCode.OK)
+            { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") };
+    }
+
+    private static async Task CheckDurableClientAsync()
+    {
+        var handler = new FakeHandler();
+        var device = new StoredPrintDevice { DeviceId = Guid.NewGuid(), DeviceCredential = "device-cred" };
+        var client = new DurablePrintClient("https://test.example.com/", "/api/PrintJobs",
+            () => Jwt, () => "agent-code", () => device, handler);
+        var claim = await client.ClaimAsync(10, CancellationToken.None);
+        Check(claim.Jobs.Count == 1 && claim.Jobs[0].LeaseToken == "lease-1" &&
+              handler.LastAuth == "Bearer " + Jwt && handler.LastBody.Contains("device-cred") &&
+              handler.LastBody.Contains("agent-code"),
+            "claim sends JWT + agentCode + device credential and parses lease");
+        var paired = await client.PairAsync("1234-5678", "PC", CancellationToken.None);
+        Check(paired.DeviceCredential == "cred-1" && handler.LastAuth == null,
+            "pairing is anonymous by pairing code and returns credential once");
+        var stored = JsonConvert.SerializeObject(new StoredPrintDevice
+            { DeviceId = paired.DeviceId, DeviceCredential = paired.DeviceCredential,
+              ProtectedDeviceCredential = "protected-value" });
+        Check(!stored.Contains("cred-1") && stored.Contains("protected-value"),
+            "stored device JSON never contains plain credential");
     }
 
     private sealed class TestHub : Hub
