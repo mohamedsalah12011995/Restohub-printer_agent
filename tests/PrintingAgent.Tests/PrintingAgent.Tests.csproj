@@ -9,6 +9,7 @@
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="7.0.3" />
     <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="7.0.3" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.2" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
     <Compile Include="..\..\PrintingAgent\AuthTokenParser.cs" Link="AuthTokenParser.cs" />
     <Compile Include="..\..\PrintingAgent\AuthFailure.cs" Link="AuthFailure.cs" />
     <Compile Include="..\..\PrintingAgent\WorkerRunner.cs" Link="WorkerRunner.cs" />
@@ -17,6 +18,8 @@
     <Compile Include="..\..\PrintingAgent\PrintDedupe.cs" Link="PrintDedupe.cs" />
     <Compile Include="..\..\PrintingAgent\DurablePrintModels.cs" Link="DurablePrintModels.cs" />
     <Compile Include="..\..\PrintingAgent\DurablePrintQueue.cs" Link="DurablePrintQueue.cs" />
+    <Compile Include="..\..\PrintingAgent\DurablePrintClient.cs" Link="DurablePrintClient.cs" />
+    <Compile Include="..\..\PrintingAgent\DeviceCredentialStore.cs" Link="DeviceCredentialStore.cs" />
     <Compile Include="..\..\PrintingAgent\Models\ApiResult.cs" Link="ApiResult.cs" />
     <Compile Include="..\..\PrintingAgent\Models\Order\OrderRDLC.cs" Link="OrderRDLC.cs" />
   </ItemGroup>
