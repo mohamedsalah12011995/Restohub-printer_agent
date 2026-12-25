@@ -3,6 +3,15 @@ using PrintingAgent;
 using PrintingAgent.Models;
 using System;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.SignalR;
+using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 
 internal static class Program
 {
@@ -31,9 +40,45 @@ internal static class Program
         Check(!AuthFailure.IsUnauthorized(new Exception("Connection refused")),
             "network failure is not classified as unauthorized");
 
+        await CheckPrintArityAsync();
+
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
+    }
+
+    private static async Task CheckPrintArityAsync()
+    {
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Logging.ClearProviders();
+        builder.Services.AddSignalR();
+        await using var app = builder.Build();
+        app.MapHub<TestHub>("/PrintingHub");
+        await app.StartAsync();
+        var server = app.GetTestServer();
+
+        var twoArg = new TaskCompletionSource<int>();
+        await using var connection = new HubConnectionBuilder()
+            .WithUrl("http://localhost/PrintingHub", options =>
+            {
+                options.HttpMessageHandlerFactory = _ => server.CreateHandler();
+                options.Transports = HttpTransportType.LongPolling;
+            })
+            .Build();
+        connection.On<int, object>("Print", (orderId, ignored) => twoArg.TrySetResult(orderId));
+        await connection.StartAsync();
+
+        await connection.InvokeAsync("SendTwoArg", 42);
+        var receivedTwo = await Task.WhenAny(twoArg.Task, Task.Delay(5000)) == twoArg.Task;
+        Check(receivedTwo && twoArg.Task.Result == 42, "Print(orderId, null) invokes two-argument handler");
+
+        await app.StopAsync();
+    }
+
+    private sealed class TestHub : Hub
+    {
+        public Task SendTwoArg(int orderId) => Clients.Caller.SendAsync("Print", orderId, null);
     }
 
     private static void Check(bool condition, string name)
