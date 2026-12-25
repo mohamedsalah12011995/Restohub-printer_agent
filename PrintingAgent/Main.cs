@@ -134,8 +134,16 @@ namespace PrintingAgent
                 await Connection.StartAsync();
                 if (!await RegisterAsync("Register"))
                     return;
-                await StartPrintingWorker();
-                await StartUnPrintingWorker();
+                if (_cts == null || _cts.IsCancellationRequested)
+                    _cts = new CancellationTokenSource();
+
+                await WorkerRunner.RunBothAsync(
+                    () => StartPrintingWorker(_cts.Token),
+                    () => StartUnPrintingWorker(_cts.Token));
+            }
+            catch (OperationCanceledException)
+            {
+                connected = false;
             }
             catch (Exception ex)
             {
@@ -193,36 +201,36 @@ namespace PrintingAgent
        // public static readonly HashSet<int> _FailedPrintOrders = [];
         public static readonly Channel<(PrintRecord order,int times)> _UnPrintChannel = Channel.CreateUnbounded<(PrintRecord, int)>();
 
-        private readonly CancellationTokenSource _cts = new();
+        private CancellationTokenSource _cts = new CancellationTokenSource();
 
         //  public bool PausePrinting { get; set; }
-        async Task StartPrintingWorker()
+        async Task StartPrintingWorker(CancellationToken token)
         {
-            while (await _printChannel.Reader.WaitToReadAsync(_cts.Token))
+            while (await _printChannel.Reader.WaitToReadAsync(token))
             {
                 while (_printChannel.Reader.TryRead(out var order))
                 {
                     while (PausePrinting)
-                        await Task.Delay(1000);
+                        await Task.Delay(1000, token);
 
                     await PrintOrderAsync(order.orderId,order.times);
-                    await Task.Delay(3000);
+                    await Task.Delay(3000, token);
                 }
             }
         }
 
-        async Task StartUnPrintingWorker()
+        async Task StartUnPrintingWorker(CancellationToken token)
         {
-            while (await _UnPrintChannel.Reader.WaitToReadAsync(_cts.Token))
+            while (await _UnPrintChannel.Reader.WaitToReadAsync(token))
             {
                 while (_UnPrintChannel.Reader.TryRead(out var order))
                 {
                     while (PausePrinting)
-                        await Task.Delay(1000);
+                        await Task.Delay(1000, token);
 
                     ChangeGridData(dgv1,$"Retry Printing {order.times}",order.order.PrintData.Id.ToString(),order.order.Printer.Name?? order.order.Printer.IPAddress, DateTime.Now.ToString(),Color.LightBlue);
                     await SendToPrinter(order.order, order.times);
-                    await Task.Delay(3000);
+                    await Task.Delay(3000, token);
                 }
             }
         }
@@ -428,7 +436,9 @@ namespace PrintingAgent
 
         public async Task Stop()
         {
-            _cts.Cancel();
+            connected = false;
+            if (_cts != null)
+                _cts.Cancel();
 
             if (Connection != null)
                 await Connection.DisposeAsync();
