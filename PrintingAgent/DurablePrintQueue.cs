@@ -334,6 +334,32 @@ namespace PrintingAgent
             }
         }
 
+        /// <summary>
+        /// Bounded local history. Unresolved Ambiguous is never pruned;
+        /// DeadLetter is retained longer for audit. Failed/Superseded mean
+        /// no local bytes are awaiting resolution and may be reclaimed by
+        /// the server as a fresh claim if still relevant.
+        /// </summary>
+        public int PruneTerminal(DateTime nowUtc,
+            TimeSpan? terminalRetention = null, TimeSpan? deadLetterRetention = null)
+        {
+            if (IsCorrupt) return 0;
+            var terminal = terminalRetention ?? TimeSpan.FromDays(7);
+            var dead = deadLetterRetention ?? TimeSpan.FromDays(30);
+            lock (_gate)
+            {
+                var removed = _jobs.RemoveAll(job =>
+                    (job.State == LocalPrintStates.DeadLetter &&
+                        nowUtc - job.UpdatedAtUtc >= dead) ||
+                    ((job.State == LocalPrintStates.Failed ||
+                      job.State == LocalPrintStates.Superseded ||
+                      (job.State == LocalPrintStates.PrintedAcked && !job.WhatsAppPending)) &&
+                        nowUtc - job.UpdatedAtUtc >= terminal));
+                if (removed > 0) Save();
+                return removed;
+            }
+        }
+
         public bool RemoveCompleted(Guid jobId)
         {
             lock (_gate)
