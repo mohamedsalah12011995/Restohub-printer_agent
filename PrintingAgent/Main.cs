@@ -159,7 +159,7 @@ namespace PrintingAgent
                     () => StartPrintingWorker(_cts.Token),
                     () => StartUnPrintingWorker(_cts.Token));
                 if (Setting.DurableJobsEnabled)
-                    await Task.WhenAll(workers, DurablePollLoopAsync(_cts.Token));
+                    await Task.WhenAll(workers, DurablePollLoopAsync(_cts.Token), DurableHeartbeatLoopAsync(_cts.Token));
                 else
                     await workers;
             }
@@ -239,9 +239,21 @@ namespace PrintingAgent
             while (!token.IsCancellationRequested)
             {
                 await ReconcileDurableAsync("Poll");
+                await Task.Delay(TimeSpan.FromSeconds(seconds), token);
+            }
+        }
+
+        private async Task DurableHeartbeatLoopAsync(CancellationToken token)
+        {
+            // Independent of reconcile/print gate: a hung printer must not
+            // make the server think this agent is dead.
+            var seconds = Math.Max(5, Math.Min(60, Setting.DurablePollSeconds <= 0 ? 15 : Setting.DurablePollSeconds));
+            while (!token.IsCancellationRequested)
+            {
                 try
                 {
-                    await _durableClient.HeartbeatAsync(new Dictionary<string, string>(_printerStatuses), token);
+                    await _durableClient.HeartbeatAsync(
+                        new Dictionary<string, string>(_printerStatuses), token);
                 }
                 catch (DurablePrintApiException ex) when (ex.IsUnauthorized)
                 {
@@ -249,6 +261,7 @@ namespace PrintingAgent
                     this.Invoke(() => ChangeLabelInfo(statusLb, "Session expired or device revoked. Please login/re-pair."));
                     return;
                 }
+                catch (OperationCanceledException) { return; }
                 catch (Exception ex) { logs.Add(new LogEx("Heartbeat", ex.Message, DateTime.Now)); }
                 await Task.Delay(TimeSpan.FromSeconds(seconds), token);
             }
@@ -513,7 +526,9 @@ namespace PrintingAgent
                 {
                     var outcome = await printer.PrintAsync(report,
                         context?.CancellationToken ?? CancellationToken.None,
-                        context?.MarkPaperStarted);
+                        context?.MarkPaperStarted,
+                        TimeSpan.FromSeconds(Math.Max(1, Math.Min(120,
+                            Setting.PrinterWriteTimeoutSeconds <= 0 ? 15 : Setting.PrinterWriteTimeoutSeconds))));
                     if (outcome == NetworkPrintOutcome.FailedBeforePaper && scheduleRetry)
                         SchedulePrinterRetry(job, times, "Printer offline before paper started");
                     if (outcome == NetworkPrintOutcome.AmbiguousAfterPaper)

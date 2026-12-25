@@ -24,6 +24,8 @@ namespace PrintingAgent
         Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct);
         Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage, string error, CancellationToken ct, Guid? printAttemptId = null, bool paperStarted = false);
         Task<PrintHeartbeatResponse> HeartbeatAsync(object printerStatuses, CancellationToken ct);
+        Task<DurablePrintJob> RenewLeaseAsync(Guid jobId, string leaseToken,
+            Guid? printAttemptId, CancellationToken ct);
     }
 
     /// <summary>Client for the documented backend api/PrintJobs contract.</summary>
@@ -67,6 +69,14 @@ namespace PrintingAgent
             {
                 agentVersion = typeof(DurablePrintClient).Assembly.GetName().Version?.ToString(),
                 printerStatuses
+            }), true, ct);
+
+        public Task<DurablePrintJob> RenewLeaseAsync(Guid jobId, string leaseToken,
+            Guid? printAttemptId, CancellationToken ct) =>
+            PostAsync<DurablePrintJob>(jobId + "/lease/renew", Body(new
+            {
+                leaseToken,
+                printAttemptId
             }), true, ct);
 
         public Task<PairPrintDeviceResponse> PairAsync(string pairingCode, string deviceName, CancellationToken ct) =>

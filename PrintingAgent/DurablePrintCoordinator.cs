@@ -39,15 +39,17 @@ namespace PrintingAgent
         private readonly Func<LocalPrintJob, DurableExecutionContext, Task<DurableExecutionResult>> _execute;
         private readonly Func<LocalPrintJob, CancellationToken, Task<bool>> _sendWhatsApp;
         private readonly Action<string, string> _log;
+        private readonly TimeSpan? _leaseRenewalInterval;
         private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
 
         public DurablePrintCoordinator(DurablePrintQueue queue, IDurablePrintApi api,
             Func<LocalPrintJob, DurableExecutionContext, Task<DurableExecutionResult>> execute,
             Func<LocalPrintJob, CancellationToken, Task<bool>> sendWhatsApp = null,
-            Action<string, string> log = null)
+            Action<string, string> log = null, TimeSpan? leaseRenewalInterval = null)
         {
             _queue = queue; _api = api; _execute = execute;
             _sendWhatsApp = sendWhatsApp; _log = log ?? ((a, b) => { });
+            _leaseRenewalInterval = leaseRenewalInterval;
         }
 
         public async Task ReconcileAsync(CancellationToken ct)
@@ -190,9 +192,11 @@ namespace PrintingAgent
                 return;
             }
 
+            using (var executeCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
             var context = new DurableExecutionContext
             {
-                CancellationToken = ct,
+                CancellationToken = executeCts.Token,
                 MarkPaperStarted = () =>
                 {
                     _queue.MarkPaperStarted(local.Job.Id, DateTime.UtcNow);
@@ -200,6 +204,7 @@ namespace PrintingAgent
                     local.PaperStartedAtUtc = DateTime.UtcNow;
                 }
             };
+            var renewal = RenewLeaseLoopAsync(local, executeCts);
             try { result = await _execute(local, context).ConfigureAwait(false); }
             catch (Exception ex)
             {
@@ -207,7 +212,13 @@ namespace PrintingAgent
                     ? DurableExecutionResult.Ambiguous(ex.Message)
                     : DurableExecutionResult.Failed(ex.Message);
             }
+            finally
+            {
+                executeCts.Cancel();
+                try { await renewal.ConfigureAwait(false); } catch { }
+            }
 
+            }
             if (result.Outcome == DurablePrintOutcome.Ambiguous || local.PaperStarted &&
                 result.Outcome == DurablePrintOutcome.Failed)
             {
@@ -248,6 +259,46 @@ namespace PrintingAgent
             local.State = LocalPrintStates.PrintedPendingAck;
             local.WhatsAppPending = result.WhatsAppPending;
             await AckPrintedAsync(local, ct).ConfigureAwait(false);
+        }
+
+        private async Task RenewLeaseLoopAsync(LocalPrintJob local,
+            CancellationTokenSource executeCts)
+        {
+            var interval = _leaseRenewalInterval ?? TimeSpan.FromSeconds(30);
+            if (local.Job.LeaseExpiresAtUtc.HasValue)
+            {
+                var remaining = local.Job.LeaseExpiresAtUtc.Value - DateTime.UtcNow;
+                var suggested = TimeSpan.FromTicks(Math.Max(
+                    TimeSpan.FromSeconds(5).Ticks, remaining.Ticks / 3));
+                if (!_leaseRenewalInterval.HasValue && suggested < interval) interval = suggested;
+            }
+            while (!executeCts.IsCancellationRequested)
+            {
+                try { await Task.Delay(interval, executeCts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException) { return; }
+                try
+                {
+                    var renewed = await _api.RenewLeaseAsync(local.Job.Id,
+                        _queue.LeaseToken(local), local.Job.PrintAttemptId,
+                        executeCts.Token).ConfigureAwait(false);
+                    if (renewed != null)
+                    {
+                        _queue.UpdateLease(renewed);
+                        local.Job.LeaseExpiresAtUtc = renewed.LeaseExpiresAtUtc;
+                    }
+                }
+                catch (DurablePrintApiException ex) when (ex.IsConflict)
+                {
+                    _log("DurablePrint", "Lease renewal conflict for job " + local.Job.Id);
+                    if (!local.PaperStarted) executeCts.Cancel();
+                    return;
+                }
+                catch (OperationCanceledException) { return; }
+                catch (Exception ex)
+                {
+                    _log("DurablePrint", "Lease renewal failed: " + ex.Message);
+                }
+            }
         }
 
         private async Task AckPrintedAsync(LocalPrintJob local, CancellationToken ct)

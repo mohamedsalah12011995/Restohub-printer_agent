@@ -21,6 +21,7 @@
     <Compile Include="..\..\PrintingAgent\DurablePrintClient.cs" Link="DurablePrintClient.cs" />
     <Compile Include="..\..\PrintingAgent\DeviceCredentialStore.cs" Link="DeviceCredentialStore.cs" />
     <Compile Include="..\..\PrintingAgent\DurablePrintCoordinator.cs" Link="DurablePrintCoordinator.cs" />
+    <Compile Include="..\..\PrintingAgent\PrinterSocketWriter.cs" Link="PrinterSocketWriter.cs" />
     <Compile Include="..\..\PrintingAgent\AgentOps.cs" Link="AgentOps.cs" />
     <Compile Include="..\..\PrintingAgent\Models\Setting.cs" Link="Setting.cs" />
     <Compile Include="..\..\PrintingAgent\Models\ApiResult.cs" Link="ApiResult.cs" />

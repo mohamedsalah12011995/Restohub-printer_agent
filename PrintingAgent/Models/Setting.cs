@@ -20,6 +20,7 @@ namespace PrintingAgent
         public int DurablePollSeconds = 15;
         public bool PromptForPairingCode = true;
         public bool AutoStart;
+        public int PrinterWriteTimeoutSeconds = 15;
 
         public Setting(string signalrURL, string getOrderRecipeAPI, string updateOrderPrintingStatusAPI, 
             string authAPI, string serverURL,string whatsAppSendMessageAPI, string whatsAppSendDocumentAPI)
