@@ -219,6 +219,11 @@ internal static class Program
               handler.LastAuth == "Bearer " + Jwt && handler.LastBody.Contains("device-cred") &&
               handler.LastBody.Contains("agent-code"),
             "claim sends JWT + agentCode + device credential and parses lease");
+        var attempt = Guid.NewGuid();
+        await client.AckAsync(Guid.NewGuid(), "lease-1", "Printed", null,
+            CancellationToken.None, attempt, true);
+        Check(handler.LastBody.Contains(attempt.ToString()) && handler.LastBody.Contains("\"paperStarted\":true"),
+            "ACK contract carries printAttemptId and paperStarted");
         var paired = await client.PairAsync("1234-5678", "PC", CancellationToken.None);
         Check(paired.DeviceCredential == "cred-1" && handler.LastAuth == null,
             "pairing is anonymous by pairing code and returns credential once");
@@ -232,7 +237,7 @@ internal static class Program
     private sealed class FakeApi : IDurablePrintApi
     {
         public DurablePrintJob NextJob; public int ClaimCalls; public int PrintedAckFailures;
-        public bool ConflictOnReceived; public System.Collections.Generic.List<string> Stages =
+        public bool ConflictOnReceived; public Guid PoisonJobId; public bool ConflictOnPrinted; public System.Collections.Generic.List<string> Stages =
             new System.Collections.Generic.List<string>();
         public Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct)
         {
@@ -244,6 +249,10 @@ internal static class Program
         public Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage, string error, CancellationToken ct, Guid? printAttemptId = null, bool paperStarted = false)
         {
             Stages.Add(stage);
+            if (stage == "Received" && jobId == PoisonJobId)
+                throw new InvalidOperationException("poison job");
+            if (stage == "Printed" && ConflictOnPrinted)
+                throw new DurablePrintApiException(HttpStatusCode.Conflict, "stale lease");
             if (stage == "Received" && ConflictOnReceived)
                 throw new DurablePrintApiException(HttpStatusCode.Conflict, "conflict");
             if (stage == "Printed" && PrintedAckFailures > 0)
@@ -295,6 +304,30 @@ internal static class Program
         Check(offlineQueue.Snapshot().Single().State == LocalPrintStates.Failed &&
               offlineApi.Stages.Contains("Failed"),
             "offline printer sends Failed ACK for backend backoff/dead-letter");
+        var poisonQueue = new DurablePrintQueue(Path.Combine(dir, "poison.json"));
+        var poison = NewJob(40); var healthy = NewJob(41);
+        poisonQueue.UpsertClaimed(poison, DateTime.UtcNow);
+        poisonQueue.UpsertClaimed(healthy, DateTime.UtcNow);
+        var poisonApi = new FakeApi { PoisonJobId = poison.Id };
+        var healthyPrints = 0;
+        var poisonCoordinator = new DurablePrintCoordinator(poisonQueue, poisonApi,
+            (job, context) => { healthyPrints++; return Task.FromResult(DurableExecutionResult.Printed(false)); });
+        await poisonCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(healthyPrints == 1 && poisonQueue.Snapshot().Single().Job.Id == poison.Id,
+            "poison job is isolated and does not stop the branch");
+
+        var printedConflictApi = new FakeApi { NextJob = NewJob(42), ConflictOnPrinted = true };
+        var printedConflictQueue = new DurablePrintQueue(Path.Combine(dir, "printed409.json"));
+        var printedConflictPrints = 0;
+        var printedConflictCoordinator = new DurablePrintCoordinator(printedConflictQueue, printedConflictApi,
+            (job, context) => { context.MarkPaperStarted(); printedConflictPrints++;
+                return Task.FromResult(DurableExecutionResult.Printed(false)); });
+        await printedConflictCoordinator.ReconcileAsync(CancellationToken.None);
+        await printedConflictCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(printedConflictPrints == 1 &&
+              printedConflictQueue.Snapshot().Single().State == LocalPrintStates.Ambiguous,
+            "409 on Printed ACK holds Ambiguous and never reprints");
+
         var partialApi = new FakeApi { NextJob = NewJob(4) };
         var partialQueue = new DurablePrintQueue(Path.Combine(dir, "q4.json"));
         var partialCoordinator = new DurablePrintCoordinator(partialQueue, partialApi,
