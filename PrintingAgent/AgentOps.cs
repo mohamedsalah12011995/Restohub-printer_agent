@@ -10,6 +10,8 @@ namespace PrintingAgent
     {
         public static bool ShouldHandleLegacyPrint(bool durableEnabled) => !durableEnabled;
         public static bool ShouldHandleWakeup(bool durableEnabled) => durableEnabled;
+        public static bool ShouldRunLegacyWorkers(bool durableEnabled) => !durableEnabled;
+        public static bool ShouldAllowPrintTest(bool durableEnabled) => !durableEnabled;
     }
 
     /// <summary>401 recovery state: loops stay alive with bounded backoff.</summary>

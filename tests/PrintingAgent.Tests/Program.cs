@@ -83,8 +83,12 @@ internal static class Program
         Check(DurableModePolicy.ShouldHandleLegacyPrint(false) &&
               !DurableModePolicy.ShouldHandleLegacyPrint(true) &&
               DurableModePolicy.ShouldHandleWakeup(true) &&
-              !DurableModePolicy.ShouldHandleWakeup(false),
-            "legacy and durable events are mutually exclusive");
+              !DurableModePolicy.ShouldHandleWakeup(false) &&
+              !DurableModePolicy.ShouldRunLegacyWorkers(true) &&
+              DurableModePolicy.ShouldRunLegacyWorkers(false) &&
+              !DurableModePolicy.ShouldAllowPrintTest(true) &&
+              DurableModePolicy.ShouldAllowPrintTest(false),
+            "legacy workers and PrintTest are gated off in durable mode");
         var wakeup = JsonConvert.DeserializeObject<PrintJobWakeup>(
             "{\"jobId\":\"" + Guid.NewGuid() + "\",\"orderId\":7,\"version\":1}");
         Check(wakeup.OrderId == 7 && wakeup.Version == 1, "PrintJobWakeup payload parses");

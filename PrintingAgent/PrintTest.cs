@@ -19,6 +19,12 @@ namespace PrintingAgent
 
         private async void button1_Click(object sender, EventArgs e)
         {
+            if (!DurableModePolicy.ShouldAllowPrintTest(Main.Setting.DurableJobsEnabled))
+            {
+                MessageBox.Show("PrintTest is disabled in durable mode. Use the durable print queue / server reprint so the job has a lease and ACK.");
+                Close();
+                return;
+            }
             await Main._printChannel.Writer.WriteAsync((int.Parse(txt_OrderId.Text),1));
             Main.ChangeGridData(
             Main.Instance.dgv1,
