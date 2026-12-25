@@ -26,8 +26,12 @@ marker still precedes bytes, but the server receives no mid-print fencing
 signal and N1 attempt reset is unavailable, so the duplicate-print window
 is wider. An Ambiguous null-attempt job is never auto-reprinted and cannot
 use retry-no-paper; resolve it only by Return-to-server (then a fresh claim
-may print) or Mark-printed. Rejected claims are logged with a reason and
-counter and shown in status/tray. The agent logs a warning at startup.
+may print) or Mark-printed. In this mode ACK/renew requests **omit**
+`printAttemptId` entirely (never JSON null), so a backend DTO must treat it
+as optional for compat claims. Rejected claims are logged with a reason and
+counter and shown in status/tray, except the routine re-offer of an
+Ambiguous same-attempt job, which is logged once per job without counter/
+tray noise. The agent logs a warning at startup.
 
 ## Durable flow
 

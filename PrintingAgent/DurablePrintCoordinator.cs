@@ -297,6 +297,7 @@ namespace PrintingAgent
             }
             catch (DurablePrintApiException ex) when (ex.IsConflict)
             {
+                LogAckFailure(local, "Received", ex);
                 _queue.Transition(local.Job.Id, LocalPrintStates.Superseded, DateTime.UtcNow,
                     "Claim conflict; another agent owns the lease.");
                 return;
@@ -304,6 +305,7 @@ namespace PrintingAgent
             catch (DurablePrintApiException ex) when (ex.IsUnauthorized) { throw; }
             catch (Exception ex)
             {
+                LogAckFailure(local, "Received", ex);
                 _queue.Transition(local.Job.Id, LocalPrintStates.Claimed, DateTime.UtcNow,
                     "Received ACK failed: " + ex.Message, DateTime.UtcNow.AddSeconds(30));
                 return;
@@ -315,6 +317,7 @@ namespace PrintingAgent
             try { await AckWithLatestLeaseAsync(local, "Printing", null, ct, local.PaperBytesWritten).ConfigureAwait(false); }
             catch (DurablePrintApiException ex) when (ex.IsConflict)
             {
+                LogAckFailure(local, "Printing", ex);
                 _queue.Transition(local.Job.Id, LocalPrintStates.Superseded, DateTime.UtcNow,
                     "Lease lost before printing.");
                 return;
@@ -322,6 +325,7 @@ namespace PrintingAgent
             catch (DurablePrintApiException ex) when (ex.IsUnauthorized) { throw; }
             catch (Exception ex)
             {
+                LogAckFailure(local, "Printing", ex);
                 // Do not write paper if the server did not accept Printing
                 // for this lease/attempt.
                 _queue.Transition(local.Job.Id, LocalPrintStates.Received, DateTime.UtcNow,
@@ -430,6 +434,7 @@ namespace PrintingAgent
                 }
                 catch (Exception ex)
                 {
+                    LogAckFailure(local, "Failed", ex);
                     _queue.Transition(local.Job.Id, LocalPrintStates.Failed, DateTime.UtcNow,
                         "Failed ACK error: " + ex.Message, DateTime.UtcNow.AddSeconds(30));
                 }
@@ -444,6 +449,15 @@ namespace PrintingAgent
             local.State = LocalPrintStates.PrintedPendingAck;
             local.WhatsAppPending = result.WhatsAppPending;
             await AckPrintedAsync(local, ct).ConfigureAwait(false);
+        }
+
+        private void LogAckFailure(LocalPrintJob local, string stage, Exception ex)
+        {
+            var status = ex is DurablePrintApiException api
+                ? " HTTP " + (int)api.StatusCode : string.Empty;
+            _log("DurablePrint", "ACK failed: job=" + local.Job.Id +
+                ", order=" + local.Job.OrderId + ", stage=" + stage + "," + status +
+                " " + ex.Message);
         }
 
         private async Task<DurablePrintJob> AckWithLatestLeaseAsync(LocalPrintJob local,

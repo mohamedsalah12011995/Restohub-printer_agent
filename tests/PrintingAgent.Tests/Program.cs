@@ -120,6 +120,7 @@ internal static class Program
         await CheckTcpTransportMarkerBeforeBytesAsync();
         await CheckOperatorGateAndMarkerOnlyAckFailureAsync();
         await CheckRequirePaperStartedAckAndAttemptIdAsync();
+        await CheckAckFailureLoggingAsync();
         CheckRetentionAndLightweightAmbiguousSignal();
         await CheckLeaseTokenRotationAsync();
         await CheckWhatsAppIdempotencyAndConnectTimeoutAsync();
@@ -276,7 +277,7 @@ internal static class Program
         private readonly object _gate = new object();
         public Guid? RenewAttemptOverride;
         public DurablePrintJob NextJob; public int ClaimCalls; public int PrintedAckFailures;
-        public bool ConflictOnReceived; public Guid PoisonJobId; public bool ConflictOnPrinted; public bool ConflictOnPaperStarted; public HttpStatusCode? PaperStartedFailure; public int PaperStartedFailures; public int RenewDelayMs; public Action OnPaperStarted; public bool RotateLease; public System.Collections.Generic.List<string> AckTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<string> RenewTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<bool> PaperStartedValues = new System.Collections.Generic.List<bool>(); public System.Collections.Generic.List<string> Stages =
+        public bool ConflictOnReceived; public string AckFailureStage; public Guid PoisonJobId; public bool ConflictOnPrinted; public bool ConflictOnPaperStarted; public HttpStatusCode? PaperStartedFailure; public int PaperStartedFailures; public int RenewDelayMs; public Action OnPaperStarted; public bool RotateLease; public System.Collections.Generic.List<string> AckTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<string> RenewTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<bool> PaperStartedValues = new System.Collections.Generic.List<bool>(); public System.Collections.Generic.List<string> Stages =
             new System.Collections.Generic.List<string>();
         public Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct)
         {
@@ -292,6 +293,8 @@ internal static class Program
         {
             lock (_gate) { Stages.Add(stage); PaperStartedValues.Add(paperStarted); AckTokens.Add(leaseToken); }
             if (stage == "PaperStarted") OnPaperStarted?.Invoke();
+            if (stage == AckFailureStage)
+                throw new DurablePrintApiException(HttpStatusCode.BadRequest, "ack rejected");
             if (stage == "Received" && jobId == PoisonJobId)
                 throw new InvalidOperationException("poison job");
             if (stage == "PaperStarted" && ConflictOnPaperStarted)
@@ -1077,6 +1080,28 @@ internal static class Program
         Directory.Delete(dir, true);
     }
 
+
+    private static async Task CheckAckFailureLoggingAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-ack-log-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        foreach (var stage in new[] { "Received", "Printing", "Failed" })
+        {
+            var job = NewJob(900 + stage.Length);
+            var logs = new System.Collections.Generic.List<string>();
+            var coordinator = new DurablePrintCoordinator(
+                new DurablePrintQueue(Path.Combine(dir, stage + ".json")),
+                new FakeApi { NextJob = job, AckFailureStage = stage },
+                (j, context) => Task.FromResult(DurableExecutionResult.Failed("offline")),
+                log: (source, message) => logs.Add(message));
+            await coordinator.ReconcileAsync(CancellationToken.None);
+            Check(logs.Any(x => x.Contains("ACK failed") && x.Contains("stage=" + stage) &&
+                                x.Contains("HTTP 400") && x.Contains(job.Id.ToString()) &&
+                                x.Contains("order=" + job.OrderId)),
+                "ACK failure is durably logged with job/order/stage/status: " + stage);
+        }
+        Directory.Delete(dir, true);
+    }
 
     private static void CheckRetentionAndLightweightAmbiguousSignal()
     {
