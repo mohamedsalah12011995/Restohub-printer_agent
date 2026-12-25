@@ -76,7 +76,8 @@ namespace PrintingAgent
         private DurablePrintCoordinator _durableCoordinator;
         private StoredPrintDevice _printDevice;
         private readonly Dictionary<string, byte[]> _logoCache = new Dictionary<string, byte[]>();
-        private readonly Dictionary<string, string> _printerStatuses = new Dictionary<string, string>();
+        private readonly PrinterStatusStore _printerStatuses = new PrinterStatusStore();
+        private readonly ServerClock _serverClock = new ServerClock();
         private NotifyIcon _trayIcon;
         private readonly AuthRecoveryState _authRecovery = new AuthRecoveryState();
         private int _authPromptOpen;
@@ -221,7 +222,8 @@ namespace PrintingAgent
                 (source, message) => { logs.Add(new LogEx(source, message, DateTime.Now)); AgentLog.Write(source, message); });
             _durableCoordinator = new DurablePrintCoordinator(_durableQueue, _durableClient,
                 ExecuteDurableJobAsync, SendDurableWhatsAppAsync,
-                (source, message) => logs.Add(new LogEx(source, message, DateTime.Now)));
+                (source, message) => logs.Add(new LogEx(source, message, DateTime.Now)),
+                serverClock: _serverClock);
             if (_durableQueue.IsCorrupt)
             {
                 var message = "Local print queue is corrupt and quarantined; claim/printing are blocked. Open Print queue to recover.";
@@ -268,7 +270,7 @@ namespace PrintingAgent
             return true;
         }
 
-        private async Task<TimeSpan> HandleUnauthorizedAsync(string context)
+        private async Task<TimeSpan> HandleUnauthorizedAsync(string context, bool manual = false)
         {
             var delay = _authRecovery.RecordUnauthorized();
             logs.Add(new LogEx(context,
@@ -276,6 +278,12 @@ namespace PrintingAgent
                 delay.TotalSeconds + "s.", DateTime.Now));
             this.Invoke(() => ChangeLabelInfo(statusLb,
                 "Session expired or device revoked. Re-login/re-pair required."));
+            if (!_authRecovery.ShouldPrompt(DateTime.UtcNow, manual))
+            {
+                logs.Add(new LogEx(context,
+                    "401 prompt suppressed by cooldown; use tray Re-login / re-pair.", DateTime.Now));
+                return delay;
+            }
             if (Interlocked.Exchange(ref _authPromptOpen, 1) == 1) return delay;
             try
             {
@@ -299,7 +307,12 @@ namespace PrintingAgent
                 }
             }
             catch (Exception ex) { logs.Add(new LogEx("AuthRecovery", ex.Message, DateTime.Now)); }
-            finally { Interlocked.Exchange(ref _authPromptOpen, 0); }
+            finally
+            {
+                Interlocked.Exchange(ref _authPromptOpen, 0);
+                if (_authRecovery.RecoveryNeeded)
+                    _authRecovery.RecordPromptDismissed(DateTime.UtcNow);
+            }
             return delay;
         }
 
@@ -308,11 +321,15 @@ namespace PrintingAgent
             var seconds = Math.Max(5, Math.Min(120, Setting.DurablePollSeconds <= 0 ? 15 : Setting.DurablePollSeconds));
             while (!token.IsCancellationRequested)
             {
-                var delay = TimeSpan.FromSeconds(seconds);
-                try { await ReconcileDurableAsync("Poll"); _authRecovery.RecordSuccess(); NotifyAmbiguousIfNeeded(); }
-                catch (DurablePrintApiException ex) when (ex.IsUnauthorized)
+                TimeSpan delay;
+                try
                 {
-                    delay = await HandleUnauthorizedAsync("Poll");
+                    delay = await DurablePollRunner.RunOnceAsync(
+                        async () => { await ReconcileDurableAsync("Poll"); NotifyAmbiguousIfNeeded(); },
+                        () => HandleUnauthorizedAsync("Poll"),
+                        ex => logs.Add(new LogEx("Poll", ex.Message, DateTime.Now)),
+                        () => _authRecovery.RecordSuccess(),
+                        TimeSpan.FromSeconds(seconds));
                 }
                 catch (OperationCanceledException) { return; }
                 await Task.Delay(delay, token);
@@ -328,8 +345,10 @@ namespace PrintingAgent
             {
                 try
                 {
-                    await _durableClient.HeartbeatAsync(
-                        new Dictionary<string, string>(_printerStatuses), token);
+                    var heartbeat = await _durableClient.HeartbeatAsync(
+                        _printerStatuses.Snapshot(), token);
+                    if (heartbeat != null)
+                        _serverClock.Update(heartbeat.ServerTimeUtc, DateTime.UtcNow);
                 }
                 catch (DurablePrintApiException ex) when (ex.IsUnauthorized)
                 {
@@ -401,8 +420,8 @@ namespace PrintingAgent
                 }
                 var outcome = await SendToPrinterOutcome(record, 1, scheduleRetry: false, local.Job, context);
                 var printed = outcome == NetworkPrintOutcome.Printed;
-                _printerStatuses[(record.Printer.Id?.ToString() ?? record.Printer.IPAddress)] =
-                    printed ? "SocketAccepted" : "OfflineOrFailed";
+                _printerStatuses.Set(record.Printer.Id?.ToString() ?? record.Printer.IPAddress,
+                    printed ? "SocketAccepted" : "OfflineOrFailed");
                 await MarkAsPrinted(local.Job.OrderId, printed, record.Printer.Name ?? record.Printer.IPAddress);
                 if (outcome == NetworkPrintOutcome.AmbiguousAfterPaper)
                     return DurableExecutionResult.Ambiguous(
@@ -971,7 +990,7 @@ namespace PrintingAgent
                 var menu = new ContextMenuStrip();
                 menu.Items.Add("Show", null, (s, e) => { Show(); WindowState = FormWindowState.Normal; Activate(); });
                 menu.Items.Add("Print queue", null, async (s, e) => await ShowDurableQueueAsync());
-                menu.Items.Add("Re-login / re-pair", null, async (s, e) => await HandleUnauthorizedAsync("Manual"));
+                menu.Items.Add("Re-login / re-pair", null, async (s, e) => await HandleUnauthorizedAsync("Manual", manual: true));
                 menu.Items.Add("Exit", null, (s, e) => { _trayIcon.Visible = false; Application.Exit(); });
                 _trayIcon.ContextMenuStrip = menu;
                 _trayIcon.DoubleClick += (s, e) => { Show(); WindowState = FormWindowState.Normal; Activate(); };

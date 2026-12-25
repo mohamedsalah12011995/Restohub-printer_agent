@@ -1,6 +1,9 @@
 using Newtonsoft.Json;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
@@ -19,14 +22,23 @@ namespace PrintingAgent
     public class AuthRecoveryState
     {
         public int Failures { get; private set; }
+        public DateTime? LastPromptDismissedUtc { get; private set; }
         public bool RecoveryNeeded => Failures > 0;
+        public bool ShouldPrompt(DateTime nowUtc, bool manual = false)
+        {
+            if (manual) return true;
+            return !LastPromptDismissedUtc.HasValue ||
+                   nowUtc - LastPromptDismissedUtc.Value >= TimeSpan.FromMinutes(15);
+        }
+        public void RecordPromptDismissed(DateTime nowUtc) =>
+            LastPromptDismissedUtc = nowUtc;
         public TimeSpan RecordUnauthorized()
         {
             Failures++;
             var seconds = Math.Min(60, 5 * (1 << Math.Min(4, Failures - 1)));
             return TimeSpan.FromSeconds(seconds);
         }
-        public void RecordSuccess() => Failures = 0;
+        public void RecordSuccess() { Failures = 0; LastPromptDismissedUtc = null; }
     }
 
     public static class SettingsValidator
@@ -109,6 +121,65 @@ namespace PrintingAgent
         }
     }
 
+
+
+    /// <summary>Thread-safe printer status snapshot for print/heartbeat threads.</summary>
+    public class PrinterStatusStore
+    {
+        private readonly ConcurrentDictionary<string, string> _statuses =
+            new ConcurrentDictionary<string, string>();
+        public void Set(string key, string value)
+        {
+            if (!string.IsNullOrEmpty(key)) _statuses[key] = value;
+        }
+        public Dictionary<string, string> Snapshot() =>
+            new Dictionary<string, string>(_statuses);
+    }
+
+    /// <summary>Server-clock offset learned from heartbeat/claim/ACK responses.</summary>
+    public class ServerClock
+    {
+        private long _offsetTicks;
+        public TimeSpan Offset => TimeSpan.FromTicks(Interlocked.Read(ref _offsetTicks));
+        public bool Update(DateTime serverTimeUtc, DateTime localNowUtc)
+        {
+            if (serverTimeUtc == default(DateTime)) return false;
+            var offset = DateTime.SpecifyKind(serverTimeUtc, DateTimeKind.Utc) - localNowUtc;
+            if (offset.Duration() > TimeSpan.FromHours(24)) return false;
+            Interlocked.Exchange(ref _offsetTicks, offset.Ticks);
+            return true;
+        }
+        public DateTime ServerNow(DateTime localNowUtc) => localNowUtc + Offset;
+    }
+
+    /// <summary>One durable poll iteration, extracted from WinForms for tests.</summary>
+    public static class DurablePollRunner
+    {
+        public static async Task<TimeSpan> RunOnceAsync(
+            Func<Task> reconcile,
+            Func<Task<TimeSpan>> unauthorized,
+            Action<Exception> log,
+            Action success,
+            TimeSpan normalDelay)
+        {
+            try
+            {
+                await reconcile().ConfigureAwait(false);
+                success?.Invoke();
+                return normalDelay;
+            }
+            catch (DurablePrintApiException ex) when (ex.IsUnauthorized)
+            {
+                return await unauthorized().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex)
+            {
+                log?.Invoke(ex);
+                return normalDelay;
+            }
+        }
+    }
 
     /// <summary>Proactive Ambiguous signal: notify once per changed job set.</summary>
     public class AmbiguousSignalTracker

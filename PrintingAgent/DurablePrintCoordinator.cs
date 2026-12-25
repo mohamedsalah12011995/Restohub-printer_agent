@@ -42,16 +42,19 @@ namespace PrintingAgent
         private readonly Func<LocalPrintJob, CancellationToken, Task<bool>> _sendWhatsApp;
         private readonly Action<string, string> _log;
         private readonly TimeSpan? _leaseRenewalInterval;
+        private readonly ServerClock _serverClock;
         private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
 
         public DurablePrintCoordinator(DurablePrintQueue queue, IDurablePrintApi api,
             Func<LocalPrintJob, DurableExecutionContext, Task<DurableExecutionResult>> execute,
             Func<LocalPrintJob, CancellationToken, Task<bool>> sendWhatsApp = null,
-            Action<string, string> log = null, TimeSpan? leaseRenewalInterval = null)
+            Action<string, string> log = null, TimeSpan? leaseRenewalInterval = null,
+            ServerClock serverClock = null)
         {
             _queue = queue; _api = api; _execute = execute;
             _sendWhatsApp = sendWhatsApp; _log = log ?? ((a, b) => { });
             _leaseRenewalInterval = leaseRenewalInterval;
+            _serverClock = serverClock ?? new ServerClock();
         }
 
         public async Task ReconcileAsync(CancellationToken ct)
@@ -67,6 +70,8 @@ namespace PrintingAgent
                     await ProcessSafelyAsync(job, ct).ConfigureAwait(false);
 
                 var claim = await _api.ClaimAsync(10, ct).ConfigureAwait(false);
+                if (claim?.ServerTimeUtc.HasValue == true)
+                    _serverClock.Update(claim.ServerTimeUtc.Value, DateTime.UtcNow);
                 foreach (var job in claim?.Jobs ?? new System.Collections.Generic.List<DurablePrintJob>())
                 {
                     try { _queue.UpsertClaimed(job, DateTime.UtcNow); }
@@ -160,7 +165,7 @@ namespace PrintingAgent
 
         private async Task ProcessAsync(LocalPrintJob local, CancellationToken ct)
         {
-            var now = DateTime.UtcNow;
+            var now = _serverClock.ServerNow(DateTime.UtcNow);
             if (local.State == LocalPrintStates.PrintedPendingAck)
             {
                 await AckPrintedAsync(local, ct).ConfigureAwait(false);
@@ -326,7 +331,7 @@ namespace PrintingAgent
             var interval = _leaseRenewalInterval ?? TimeSpan.FromSeconds(30);
             if (local.Job.LeaseExpiresAtUtc.HasValue)
             {
-                var remaining = local.Job.LeaseExpiresAtUtc.Value - DateTime.UtcNow;
+                var remaining = local.Job.LeaseExpiresAtUtc.Value - _serverClock.ServerNow(DateTime.UtcNow);
                 var suggested = TimeSpan.FromTicks(Math.Max(
                     TimeSpan.FromSeconds(5).Ticks, remaining.Ticks / 3));
                 if (!_leaseRenewalInterval.HasValue && suggested < interval) interval = suggested;
@@ -342,6 +347,8 @@ namespace PrintingAgent
                         executeCts.Token).ConfigureAwait(false);
                     if (renewed != null)
                     {
+                        if (renewed.ServerTimeUtc.HasValue)
+                            _serverClock.Update(renewed.ServerTimeUtc.Value, DateTime.UtcNow);
                         _queue.UpdateLease(renewed);
                         local.Job.LeaseExpiresAtUtc = renewed.LeaseExpiresAtUtc;
                     }
