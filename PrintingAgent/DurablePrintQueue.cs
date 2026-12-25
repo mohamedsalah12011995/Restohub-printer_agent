@@ -142,7 +142,11 @@ namespace PrintingAgent
 
         private static bool IsDue(LocalPrintJob job, DateTime nowUtc)
         {
-            if (job.NextAttemptAtUtc.HasValue && job.NextAttemptAtUtc.Value > nowUtc)
+            // ACK/WhatsApp recovery is driven by reconcile/poll cadence and
+            // must not be hidden by a stale local next-attempt timestamp.
+            if (job.State != LocalPrintStates.PrintedPendingAck &&
+                job.State != LocalPrintStates.PrintedAcked &&
+                job.NextAttemptAtUtc.HasValue && job.NextAttemptAtUtc.Value > nowUtc)
                 return false;
             return job.State == LocalPrintStates.Claimed ||
                    job.State == LocalPrintStates.Received ||

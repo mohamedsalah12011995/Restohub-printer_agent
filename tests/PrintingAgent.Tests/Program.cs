@@ -72,6 +72,7 @@ internal static class Program
 
         CheckDurableQueue();
         await CheckDurableClientAsync();
+        await CheckCoordinatorAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -198,6 +199,75 @@ internal static class Program
               ProtectedDeviceCredential = "protected-value" });
         Check(!stored.Contains("cred-1") && stored.Contains("protected-value"),
             "stored device JSON never contains plain credential");
+    }
+
+    private sealed class FakeApi : IDurablePrintApi
+    {
+        public DurablePrintJob NextJob; public int ClaimCalls; public int PrintedAckFailures;
+        public bool ConflictOnReceived; public System.Collections.Generic.List<string> Stages =
+            new System.Collections.Generic.List<string>();
+        public Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct)
+        {
+            ClaimCalls++;
+            var jobs = new System.Collections.Generic.List<DurablePrintJob>();
+            if (NextJob != null) { jobs.Add(NextJob); NextJob = null; }
+            return Task.FromResult(new ClaimPrintJobsResponse { Jobs = jobs });
+        }
+        public Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage, string error, CancellationToken ct)
+        {
+            Stages.Add(stage);
+            if (stage == "Received" && ConflictOnReceived)
+                throw new DurablePrintApiException(HttpStatusCode.Conflict, "conflict");
+            if (stage == "Printed" && PrintedAckFailures > 0)
+            { PrintedAckFailures--; throw new Exception("network down"); }
+            return Task.FromResult(new DurablePrintJob { Id = jobId, Status = stage == "Failed" ? "Failed" : "Printing" });
+        }
+        public Task<PrintHeartbeatResponse> HeartbeatAsync(object statuses, CancellationToken ct) =>
+            Task.FromResult(new PrintHeartbeatResponse());
+    }
+
+    private static DurablePrintJob NewJob(int order) => new DurablePrintJob
+    {
+        Id = Guid.NewGuid(), OrderId = order, CompanyId = 1, BranchId = 2, PrinterId = 3,
+        Priority = 10, LeaseToken = "lease", LeaseExpiresAtUtc = DateTime.UtcNow.AddMinutes(2),
+        CreatedAtUtc = DateTime.UtcNow, IdempotencyKey = "k" + order
+    };
+
+    private static async Task CheckCoordinatorAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-coord-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var queue = new DurablePrintQueue(Path.Combine(dir, "q.json"));
+        var api = new FakeApi { NextJob = NewJob(1), PrintedAckFailures = 1 };
+        var prints = 0; var whatsApps = 0;
+        var coordinator = new DurablePrintCoordinator(queue, api,
+            (job, ct) => { prints++; return Task.FromResult(DurableExecutionResult.Printed(true)); },
+            (job, ct) => { whatsApps++; return Task.FromResult(true); });
+        await coordinator.ReconcileAsync(CancellationToken.None);
+        Check(prints == 1 && whatsApps == 0 && queue.Snapshot().Single().State == LocalPrintStates.PrintedPendingAck,
+            "ACK failure after printing keeps PrintedPendingAck and delays WhatsApp");
+        await coordinator.ReconcileAsync(CancellationToken.None);
+        Check(prints == 1 && whatsApps == 1 && queue.Snapshot().Count == 0,
+            "reconnect reconciliation retries ACK/WhatsApp without reprinting");
+
+        var conflictApi = new FakeApi { NextJob = NewJob(2), ConflictOnReceived = true };
+        var conflictQueue = new DurablePrintQueue(Path.Combine(dir, "q2.json"));
+        var conflictPrints = 0;
+        var conflictCoordinator = new DurablePrintCoordinator(conflictQueue, conflictApi,
+            (job, ct) => { conflictPrints++; return Task.FromResult(DurableExecutionResult.Printed(false)); });
+        await conflictCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(conflictPrints == 0 && conflictQueue.Snapshot().Single().State == LocalPrintStates.Superseded,
+            "claim conflict prevents duplicate printing");
+
+        var offlineApi = new FakeApi { NextJob = NewJob(3) };
+        var offlineQueue = new DurablePrintQueue(Path.Combine(dir, "q3.json"));
+        var offlineCoordinator = new DurablePrintCoordinator(offlineQueue, offlineApi,
+            (job, ct) => Task.FromResult(DurableExecutionResult.Failed("printer offline")));
+        await offlineCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(offlineQueue.Snapshot().Single().State == LocalPrintStates.Failed &&
+              offlineApi.Stages.Contains("Failed"),
+            "offline printer sends Failed ACK for backend backoff/dead-letter");
+        Directory.Delete(dir, true);
     }
 
     private sealed class TestHub : Hub
