@@ -67,6 +67,8 @@ namespace PrintingAgent
             if (!await _gate.WaitAsync(0, ct).ConfigureAwait(false)) return;
             try
             {
+                var pruned = _queue.PruneTerminal(DateTime.UtcNow);
+                if (pruned > 0) _log("DurablePrint", "Pruned " + pruned + " terminal local print job(s).");
                 // ACK/WhatsApp recovery first: these must never reprint.
                 foreach (var job in _queue.Due(DateTime.UtcNow))
                     await ProcessSafelyAsync(job, ct).ConfigureAwait(false);

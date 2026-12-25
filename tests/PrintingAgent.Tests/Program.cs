@@ -120,6 +120,7 @@ internal static class Program
         await CheckTcpTransportMarkerBeforeBytesAsync();
         await CheckOperatorGateAndMarkerOnlyAckFailureAsync();
         await CheckRequirePaperStartedAckAndAttemptIdAsync();
+        CheckRetentionAndLightweightAmbiguousSignal();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -907,6 +908,38 @@ internal static class Program
         await nullCoordinator.ReconcileAsync(CancellationToken.None);
         Check(nullPrints == 0 && nullQueue.Snapshot().Count == 0 && nullApi.Stages.Count == 0,
             "claim with printAttemptId=null is rejected before queueing or printing");
+        Directory.Delete(dir, true);
+    }
+
+
+    private static void CheckRetentionAndLightweightAmbiguousSignal()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-retention-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var queue = new DurablePrintQueue(Path.Combine(dir, "q.json"));
+        var now = DateTime.UtcNow;
+        LocalPrintJob Add(string state, double ageDays, bool whatsAppPending = false)
+        {
+            var job = NewJob(800 + queue.Snapshot().Count);
+            queue.UpsertClaimed(job, now.AddDays(-ageDays));
+            queue.Transition(job.Id, state, now.AddDays(-ageDays),
+                whatsAppPending: whatsAppPending);
+            return queue.Get(job.Id);
+        }
+        var failed = Add(LocalPrintStates.Failed, 8);
+        var superseded = Add(LocalPrintStates.Superseded, 8);
+        var deadRecent = Add(LocalPrintStates.DeadLetter, 8);
+        var deadOld = Add(LocalPrintStates.DeadLetter, 31);
+        var ambiguous = Add(LocalPrintStates.Ambiguous, 365);
+        var printedPendingWhatsApp = Add(LocalPrintStates.PrintedAcked, 365, true);
+        Check(queue.AmbiguousJobIds().SequenceEqual(new[] { ambiguous.Job.Id }),
+            "N8 Ambiguous poll signal uses lightweight IDs without queue Snapshot clone");
+        Check(queue.PruneTerminal(now) == 3 &&
+              queue.Get(failed.Job.Id) == null && queue.Get(superseded.Job.Id) == null &&
+              queue.Get(deadOld.Job.Id) == null && queue.Get(deadRecent.Job.Id) != null &&
+              queue.Get(ambiguous.Job.Id) != null &&
+              queue.Get(printedPendingWhatsApp.Job.Id) != null,
+            "N8 retention prunes old terminal jobs but keeps Ambiguous/DeadLetter audit/WhatsApp pending");
         Directory.Delete(dir, true);
     }
 

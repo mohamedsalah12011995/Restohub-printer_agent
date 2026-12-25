@@ -243,9 +243,8 @@ namespace PrintingAgent
         private void NotifyAmbiguousIfNeeded()
         {
             if (_durableQueue == null) return;
-            var ambiguous = _durableQueue.Snapshot()
-                .Where(j => j.State == LocalPrintStates.Ambiguous).ToList();
-            if (!_ambiguousSignal.ShouldNotify(ambiguous.Select(j => j.Job.Id))) return;
+            var ambiguous = _durableQueue.AmbiguousJobIds();
+            if (!_ambiguousSignal.ShouldNotify(ambiguous)) return;
             var message = ambiguous.Count + " Ambiguous print job(s) need an operator decision. Open Print queue.";
             logs.Add(new LogEx("DurableQueue", message, DateTime.Now));
             AgentLog.Write("DurableQueue", message);

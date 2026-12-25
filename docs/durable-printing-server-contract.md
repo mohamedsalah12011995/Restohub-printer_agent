@@ -97,8 +97,9 @@ Response `200` (the agent branches on `status`):
 
 `status` is one of `Claimed|Received|Printing|Spooled|Printed|Failed|
 Returned|Ambiguous|DeadLetter`. When a `Failed` ACK exhausts attempts the
-server returns `{ "id": 123, "status": "DeadLetter", "serverTimeUtc": … }`
-and the agent removes the job locally without further retry.
+server returns `{ "id": "job-guid", "status": "DeadLetter", "serverTimeUtc": … }`.
+The agent does not retry it and retains the local DeadLetter record for
+30 days for audit, then prunes it; unresolved Ambiguous is never pruned.
 
 Stages in order: `Received` → `Printing` (`paperStarted=false`) →
 **`PaperStarted`** (`paperStarted=true`, sent from inside the agent's
