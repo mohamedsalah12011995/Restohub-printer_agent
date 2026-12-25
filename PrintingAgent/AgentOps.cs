@@ -12,6 +12,20 @@ namespace PrintingAgent
         public static bool ShouldHandleWakeup(bool durableEnabled) => durableEnabled;
     }
 
+    /// <summary>401 recovery state: loops stay alive with bounded backoff.</summary>
+    public class AuthRecoveryState
+    {
+        public int Failures { get; private set; }
+        public bool RecoveryNeeded => Failures > 0;
+        public TimeSpan RecordUnauthorized()
+        {
+            Failures++;
+            var seconds = Math.Min(60, 5 * (1 << Math.Min(4, Failures - 1)));
+            return TimeSpan.FromSeconds(seconds);
+        }
+        public void RecordSuccess() => Failures = 0;
+    }
+
     public static class SettingsValidator
     {
         public static List<string> Validate(Setting setting)
