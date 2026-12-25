@@ -80,5 +80,6 @@ namespace PrintingAgent
         public string LastError { get; set; }
         public bool WhatsAppPending { get; set; }
         public bool WhatsAppSent { get; set; }
+        public List<string> CompletedRecordKeys { get; set; } = new List<string>();
     }
 }

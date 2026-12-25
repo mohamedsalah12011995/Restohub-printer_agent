@@ -235,7 +235,7 @@ namespace PrintingAgent
                 await ReconcileDurableAsync("Poll");
                 try
                 {
-                    await _durableClient.HeartbeatAsync(_printerStatuses, token);
+                    await _durableClient.HeartbeatAsync(new Dictionary<string, string>(_printerStatuses), token);
                 }
                 catch (DurablePrintApiException ex) when (ex.IsUnauthorized)
                 {
@@ -284,12 +284,21 @@ namespace PrintingAgent
             var whatsAppPending = false;
             foreach (var record in records)
             {
+                var recordKey = (record.Printer.Id?.ToString() ?? record.Printer.IPAddress) + "|" +
+                                (record.Printer.IsDefault == true ? "default" : "category");
+                if (_durableQueue.IsRecordCompleted(local.Job.Id, recordKey))
+                {
+                    if (record.Printer.IsDefault == true && !string.IsNullOrEmpty(record.PrintData.CustomerPhone))
+                        whatsAppPending = true;
+                    continue;
+                }
                 if (record.Printer.IsDefault != true)
                     record.PrintData.OrderItems = record.PrintData.OrderItems.Where(x => x.IsPrinted == false).ToList();
                 if (record.PrintData.IsSelfOrder == true)
                 {
                     whatsAppPending = record.Printer.IsDefault == true &&
                         !string.IsNullOrEmpty(record.PrintData.CustomerPhone);
+                    _durableQueue.MarkRecordCompleted(local.Job.Id, recordKey, DateTime.UtcNow);
                     continue;
                 }
                 var printed = await SendToPrinter(record, 1, scheduleRetry: false, local.Job);
@@ -299,6 +308,7 @@ namespace PrintingAgent
                 if (!printed)
                     return DurableExecutionResult.Failed("Printer offline or socket write failed: " + record.Printer.IPAddress);
                 await SetPrintedOrderItems(record);
+                _durableQueue.MarkRecordCompleted(local.Job.Id, recordKey, DateTime.UtcNow);
                 if (record.Printer.IsDefault == true && !string.IsNullOrEmpty(record.PrintData.CustomerPhone))
                     whatsAppPending = true;
             }
