@@ -52,11 +52,18 @@
     <Content Include="Resources\TOPBG.png" />
     <Content Include="Resources\Update.png" />
   </ItemGroup>
-  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='GitHub|AnyCPU'">
+  <PropertyGroup>
     <GenerateResourceUsePreserializedResources>true</GenerateResourceUsePreserializedResources>
   </PropertyGroup>
-  <ItemGroup Condition="'$(Configuration)|$(Platform)' == 'GitHub|AnyCPU'">
+  <ItemGroup>
     <PackageReference Include="System.Resources.Extensions" Version="7.0.0" />
+    <Content Include="RDLC\*.rdlc">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <Link>RDLC\%(Filename)%(Extension)</Link>
+    </Content>
+    <Content Include="AppSettings.template.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
   </ItemGroup>
   <ItemGroup>
     <Reference Include="System.Web" />
