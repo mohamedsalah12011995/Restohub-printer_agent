@@ -53,26 +53,39 @@ namespace PrintingAgent
                 var existing = Find(job);
                 if (existing != null)
                 {
+                    var attemptChanged = existing.Job.PrintAttemptId != job.PrintAttemptId;
                     // Duplicate wake-up/claim for a job already printed locally
                     // must never make it printable again.
-                    if (existing.State == LocalPrintStates.Ambiguous)
+                    if (existing.State == LocalPrintStates.PrintedPendingAck ||
+                        existing.State == LocalPrintStates.PrintedAcked)
+                        return false;
+                    if (existing.State == LocalPrintStates.Ambiguous && !attemptChanged)
                     {
                         // Refresh the saved lease for operator resolution, but
-                        // never make an ambiguous paper attempt printable again.
+                        // never make the same ambiguous attempt printable again.
                         existing.Job = job;
                         existing.ProtectedLeaseToken = Protect(job.LeaseToken);
                         existing.UpdatedAtUtc = nowUtc;
                         Save();
                         return false;
                     }
-                    if (existing.State == LocalPrintStates.PrintedPendingAck ||
-                        existing.State == LocalPrintStates.PrintedAcked)
-                        return false;
                     existing.Job = job;
                     existing.ProtectedLeaseToken = Protect(job.LeaseToken);
                     existing.State = LocalPrintStates.Claimed;
                     existing.NextAttemptAtUtc = null;
                     existing.UpdatedAtUtc = nowUtc;
+                    if (attemptChanged)
+                    {
+                        // Paper/progress markers belong to one print attempt.
+                        // A reissue must not inherit PaperStarted (N1) or
+                        // completed-record progress from the prior attempt.
+                        existing.PaperStarted = false;
+                        existing.PaperStartedAtUtc = null;
+                        existing.CompletedRecordKeys = new System.Collections.Generic.List<string>();
+                        existing.WhatsAppPending = false;
+                        existing.WhatsAppSent = false;
+                        existing.LastError = null;
+                    }
                 }
                 else
                 {

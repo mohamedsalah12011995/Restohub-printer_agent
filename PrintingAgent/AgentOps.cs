@@ -2,6 +2,7 @@ using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.RegularExpressions;
 
 namespace PrintingAgent
@@ -105,6 +106,28 @@ namespace PrintingAgent
                 }
             }
             catch { /* logging must never break printing */ }
+        }
+    }
+
+    /// <summary>Unique durable progress key for one record occurrence.</summary>
+    public static class DurableRecordKey
+    {
+        public static string For(LocalPrintJob local, int recordIndex,
+            string printerKey, bool isDefault, int orderId,
+            System.Collections.Generic.IEnumerable<int> itemIds)
+        {
+            var items = itemIds == null ? string.Empty :
+                string.Join(",", itemIds.OrderBy(id => id));
+            return string.Join("|", new[]
+            {
+                local?.Job?.Id.ToString() ?? string.Empty,
+                local?.Job?.PrintAttemptId?.ToString() ?? string.Empty,
+                recordIndex.ToString(),
+                printerKey ?? string.Empty,
+                isDefault ? "default" : "category",
+                orderId.ToString(),
+                items
+            });
         }
     }
 }

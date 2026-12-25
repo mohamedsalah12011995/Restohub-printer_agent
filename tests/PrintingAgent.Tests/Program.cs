@@ -113,6 +113,7 @@ internal static class Program
               !progressRecovered.IsRecordCompleted(progressJob.Id, "4|category"),
             "partial multi-record progress survives restart and prevents reprinting completed record");
         Directory.Delete(progressDir, true);
+        await CheckAttemptResetRecordKeyAndZeroPagesAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -486,6 +487,45 @@ internal static class Program
         await coordinator.ReconcileAsync(CancellationToken.None);
         Check(api.RenewCalls >= 2 && queue.Snapshot().Count == 0,
             "lease is renewed during a long print");
+        Directory.Delete(dir, true);
+    }
+
+
+    private static async Task CheckAttemptResetRecordKeyAndZeroPagesAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-n1-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "q.json");
+        var queue = new DurablePrintQueue(path);
+        var first = NewJob(400); first.PrintAttemptId = Guid.NewGuid();
+        queue.UpsertClaimed(first, DateTime.UtcNow);
+        queue.MarkPaperStarted(first.Id, DateTime.UtcNow);
+        queue.MarkRecordCompleted(first.Id, "old-progress", DateTime.UtcNow);
+        queue.Transition(first.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow);
+        var reissued = NewJob(400); reissued.Id = first.Id;
+        reissued.IdempotencyKey = first.IdempotencyKey;
+        reissued.PrintAttemptId = Guid.NewGuid();
+        Check(queue.UpsertClaimed(reissued, DateTime.UtcNow), "N1 reissue with new attempt is claimable");
+        var local = queue.Snapshot().Single();
+        Check(!local.PaperStarted && local.PaperStartedAtUtc == null &&
+              local.CompletedRecordKeys.Count == 0 && local.State == LocalPrintStates.Claimed,
+            "N1 PaperStarted and attempt progress reset when PrintAttemptId changes");
+        var restarted = new DurablePrintQueue(path);
+        Check(restarted.Snapshot().Single().State == LocalPrintStates.Claimed &&
+              restarted.Due(DateTime.UtcNow).Count == 1,
+            "N1 reissued job remains due after restart instead of Ambiguous forever");
+        var key1 = DurableRecordKey.For(local, 0, "3", false, 400, new[] { 1, 2 });
+        var key2 = DurableRecordKey.For(local, 1, "3", false, 400, new[] { 1, 2 });
+        Check(key1 != key2, "N12 two non-default records on same printer/category have unique keys");
+        var marker = false;
+        using (var stream = new MemoryStream())
+        {
+            var outcome = await PrinterSocketWriter.WritePagesAsync(stream,
+                new byte[0][], TimeSpan.FromSeconds(1), CancellationToken.None,
+                () => marker = true);
+            Check(outcome == NetworkPrintOutcome.FailedBeforePaper && !marker && stream.Length == 0,
+                "N14 zero-page report fails before paper without marker or cut bytes");
+        }
         Directory.Delete(dir, true);
     }
 
