@@ -228,7 +228,10 @@ namespace PrintingAgent
                 if (job == null) return;
                 job.Job.LeaseExpiresAtUtc = renewed.LeaseExpiresAtUtc;
                 if (!string.IsNullOrEmpty(renewed.LeaseToken))
+                {
                     job.ProtectedLeaseToken = Protect(renewed.LeaseToken);
+                    job.Job.LeaseToken = renewed.LeaseToken;
+                }
                 job.UpdatedAtUtc = DateTime.UtcNow;
                 Save();
             }
@@ -236,8 +239,16 @@ namespace PrintingAgent
 
         public string LeaseToken(LocalPrintJob job)
         {
-            if (job == null || string.IsNullOrEmpty(job.ProtectedLeaseToken)) return null;
-            try { return _unprotect(job.ProtectedLeaseToken); } catch { return null; }
+            if (job?.Job == null) return null;
+            // Always read the queue's current protected token. A coordinator
+            // clone captured at claim time is stale if renew rotates it.
+            lock (_gate)
+            {
+                var current = _jobs.FirstOrDefault(j => j.Job.Id == job.Job.Id);
+                var protectedToken = current?.ProtectedLeaseToken ?? job.ProtectedLeaseToken;
+                if (string.IsNullOrEmpty(protectedToken)) return null;
+                try { return _unprotect(protectedToken); } catch { return null; }
+            }
         }
 
         public void Transition(Guid jobId, string state, DateTime nowUtc,

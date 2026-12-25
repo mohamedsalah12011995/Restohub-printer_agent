@@ -206,10 +206,9 @@ namespace PrintingAgent
                 return;
             }
 
-            var lease = _queue.LeaseToken(local);
             try
             {
-                await _api.AckAsync(local.Job.Id, lease, "Received", null, ct, local.Job.PrintAttemptId, local.PaperBytesWritten).ConfigureAwait(false);
+                await AckWithLatestLeaseAsync(local, "Received", null, ct, local.PaperBytesWritten).ConfigureAwait(false);
             }
             catch (DurablePrintApiException ex) when (ex.IsConflict)
             {
@@ -228,7 +227,7 @@ namespace PrintingAgent
 
             DurableExecutionResult result;
             _queue.Transition(local.Job.Id, LocalPrintStates.Printing, DateTime.UtcNow);
-            try { await _api.AckAsync(local.Job.Id, lease, "Printing", null, ct, local.Job.PrintAttemptId, local.PaperBytesWritten).ConfigureAwait(false); }
+            try { await AckWithLatestLeaseAsync(local, "Printing", null, ct, local.PaperBytesWritten).ConfigureAwait(false); }
             catch (DurablePrintApiException ex) when (ex.IsConflict)
             {
                 _queue.Transition(local.Job.Id, LocalPrintStates.Superseded, DateTime.UtcNow,
@@ -264,8 +263,8 @@ namespace PrintingAgent
                     try
                     {
                         if (_requirePaperStartedAck)
-                            await _api.AckAsync(local.Job.Id, lease, "PaperStarted", null,
-                                executeCts.Token, local.Job.PrintAttemptId, true).ConfigureAwait(false);
+                            await AckWithLatestLeaseAsync(local, "PaperStarted", null,
+                                executeCts.Token, true).ConfigureAwait(false);
                         // Require=false is a deliberate compatibility mode for
                         // a backend without PaperStarted: local marker still
                         // precedes bytes, but server has no mid-print signal.
@@ -336,8 +335,8 @@ namespace PrintingAgent
             {
                 try
                 {
-                    var failed = await _api.AckAsync(local.Job.Id, lease, "Failed",
-                        result.Error ?? "Printer failed", ct, local.Job.PrintAttemptId, false).ConfigureAwait(false);
+                    var failed = await AckWithLatestLeaseAsync(local, "Failed",
+                        result.Error ?? "Printer failed", ct, false).ConfigureAwait(false);
                     var dead = string.Equals(failed?.Status, "DeadLetter", StringComparison.OrdinalIgnoreCase);
                     _queue.Transition(local.Job.Id,
                         dead ? LocalPrintStates.DeadLetter : LocalPrintStates.Failed,
@@ -353,13 +352,29 @@ namespace PrintingAgent
             }
 
             // Socket/spool acceptance is recorded before terminal Printed.
-            try { await _api.AckAsync(local.Job.Id, lease, "Spooled", null, ct, local.Job.PrintAttemptId, true).ConfigureAwait(false); }
+            try { await AckWithLatestLeaseAsync(local, "Spooled", null, ct, true).ConfigureAwait(false); }
             catch (Exception ex) { _log("DurablePrint", "Spooled ACK failed: " + ex.Message); }
             _queue.Transition(local.Job.Id, LocalPrintStates.PrintedPendingAck, DateTime.UtcNow,
                 whatsAppPending: result.WhatsAppPending);
             local.State = LocalPrintStates.PrintedPendingAck;
             local.WhatsAppPending = result.WhatsAppPending;
             await AckPrintedAsync(local, ct).ConfigureAwait(false);
+        }
+
+        private async Task<DurablePrintJob> AckWithLatestLeaseAsync(LocalPrintJob local,
+            string stage, string error, CancellationToken ct, bool paperStarted)
+        {
+            var response = await _api.AckAsync(local.Job.Id, _queue.LeaseToken(local),
+                stage, error, ct, local.Job.PrintAttemptId, paperStarted).ConfigureAwait(false);
+            if (response != null && !string.IsNullOrEmpty(response.LeaseToken))
+            {
+                response.Id = local.Job.Id;
+                _queue.UpdateLease(response);
+                local.Job.LeaseExpiresAtUtc = response.LeaseExpiresAtUtc;
+            }
+            if (response?.ServerTimeUtc.HasValue == true)
+                _serverClock.Update(response.ServerTimeUtc.Value, DateTime.UtcNow);
+            return response;
         }
 
         private async Task RenewLeaseLoopAsync(LocalPrintJob local,
@@ -409,7 +424,7 @@ namespace PrintingAgent
         {
             try
             {
-                await _api.AckAsync(local.Job.Id, _queue.LeaseToken(local), "Printed", null, ct, local.Job.PrintAttemptId, true)
+                await AckWithLatestLeaseAsync(local, "Printed", null, ct, true)
                     .ConfigureAwait(false);
             }
             catch (DurablePrintApiException ex) when (ex.IsConflict)

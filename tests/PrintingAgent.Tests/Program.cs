@@ -121,6 +121,7 @@ internal static class Program
         await CheckOperatorGateAndMarkerOnlyAckFailureAsync();
         await CheckRequirePaperStartedAckAndAttemptIdAsync();
         CheckRetentionAndLightweightAmbiguousSignal();
+        await CheckLeaseTokenRotationAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -258,7 +259,7 @@ internal static class Program
     private sealed class FakeApi : IDurablePrintApi
     {
         public DurablePrintJob NextJob; public int ClaimCalls; public int PrintedAckFailures;
-        public bool ConflictOnReceived; public Guid PoisonJobId; public bool ConflictOnPrinted; public bool ConflictOnPaperStarted; public HttpStatusCode? PaperStartedFailure; public int PaperStartedFailures; public int RenewDelayMs; public System.Collections.Generic.List<bool> PaperStartedValues = new System.Collections.Generic.List<bool>(); public System.Collections.Generic.List<string> Stages =
+        public bool ConflictOnReceived; public Guid PoisonJobId; public bool ConflictOnPrinted; public bool ConflictOnPaperStarted; public HttpStatusCode? PaperStartedFailure; public int PaperStartedFailures; public int RenewDelayMs; public bool RotateLease; public System.Collections.Generic.List<string> AckTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<string> RenewTokens = new System.Collections.Generic.List<string>(); public System.Collections.Generic.List<bool> PaperStartedValues = new System.Collections.Generic.List<bool>(); public System.Collections.Generic.List<string> Stages =
             new System.Collections.Generic.List<string>();
         public Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct)
         {
@@ -269,7 +270,7 @@ internal static class Program
         }
         public Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage, string error, CancellationToken ct, Guid? printAttemptId = null, bool paperStarted = false)
         {
-            Stages.Add(stage); PaperStartedValues.Add(paperStarted);
+            Stages.Add(stage); PaperStartedValues.Add(paperStarted); AckTokens.Add(leaseToken);
             if (stage == "Received" && jobId == PoisonJobId)
                 throw new InvalidOperationException("poison job");
             if (stage == "PaperStarted" && ConflictOnPaperStarted)
@@ -290,11 +291,12 @@ internal static class Program
         public async Task<DurablePrintJob> RenewLeaseAsync(Guid jobId, string leaseToken,
             Guid? printAttemptId, CancellationToken ct)
         {
-            RenewCalls++;
+            RenewCalls++; RenewTokens.Add(leaseToken);
             if (RenewDelayMs > 0) await Task.Delay(RenewDelayMs, ct);
             if (ConflictOnRenew)
                 throw new DurablePrintApiException(HttpStatusCode.Conflict, "lease lost");
-            return new DurablePrintJob { Id = jobId, LeaseToken = leaseToken,
+            return new DurablePrintJob { Id = jobId,
+                LeaseToken = RotateLease ? "rotated-" + RenewCalls : leaseToken,
                 LeaseExpiresAtUtc = DateTime.UtcNow.AddMinutes(5), PrintAttemptId = printAttemptId };
         }
     }
@@ -940,6 +942,32 @@ internal static class Program
               queue.Get(ambiguous.Job.Id) != null &&
               queue.Get(printedPendingWhatsApp.Job.Id) != null,
             "N8 retention prunes old terminal jobs but keeps Ambiguous/DeadLetter audit/WhatsApp pending");
+        Directory.Delete(dir, true);
+    }
+
+
+    private static async Task CheckLeaseTokenRotationAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-lease-rotate-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var queue = new DurablePrintQueue(Path.Combine(dir, "q.json"));
+        var job = NewJob(900); job.LeaseToken = "initial";
+        var api = new FakeApi { NextJob = job, RotateLease = true };
+        var coordinator = new DurablePrintCoordinator(queue, api,
+            async (j, context) =>
+            {
+                await Task.Delay(170, context.CancellationToken);
+                await context.MarkPaperStarted();
+                await Task.Delay(120, context.CancellationToken);
+                return DurableExecutionResult.Printed(false);
+            }, null, null, TimeSpan.FromMilliseconds(40));
+        await coordinator.ReconcileAsync(CancellationToken.None);
+        var paperIndex = api.Stages.IndexOf("PaperStarted");
+        Check(api.RenewTokens.Count >= 2 && api.RenewTokens[0] == "initial" &&
+              api.RenewTokens[1] == "rotated-1" &&
+              paperIndex >= 0 && api.AckTokens[paperIndex].StartsWith("rotated-") &&
+              api.AckTokens.Last().StartsWith("rotated-") && queue.Snapshot().Count == 0,
+            "3.5 renew may rotate lease token; ACK/renew always use latest queue token");
         Directory.Delete(dir, true);
     }
 
