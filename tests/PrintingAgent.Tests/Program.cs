@@ -73,6 +73,13 @@ internal static class Program
         CheckDurableQueue();
         await CheckDurableClientAsync();
         await CheckCoordinatorAsync();
+        var badSettings = new Setting("/PrintingHub", "/x", "/y", "/auth", "http://example.com", "/w", "/d")
+            { DurableJobsEnabled = true, PrintJobsAPI = "/api/PrintJobs", DurablePollSeconds = 1 };
+        Check(SettingsValidator.Validate(badSettings).Count >= 2,
+            "settings validation rejects non-HTTPS server and bad poll interval");
+        var redacted = AgentLog.Redact("Bearer abc.def token=secret {\"deviceCredential\":\"cred\"}");
+        Check(!redacted.Contains("abc.def") && !redacted.Contains("secret") && !redacted.Contains("cred"),
+            "structured log redacts bearer/token/device credential");
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
