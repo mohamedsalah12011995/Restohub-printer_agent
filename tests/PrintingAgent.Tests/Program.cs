@@ -41,6 +41,7 @@ internal static class Program
             "network failure is not classified as unauthorized");
 
         await CheckPrintArityAsync();
+        await CheckWorkersStartTogetherAsync();
 
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
@@ -74,6 +75,22 @@ internal static class Program
         Check(receivedTwo && twoArg.Task.Result == 42, "Print(orderId, null) invokes two-argument handler");
 
         await app.StopAsync();
+    }
+
+    private static async Task CheckWorkersStartTogetherAsync()
+    {
+        var firstStarted = new TaskCompletionSource<bool>();
+        var secondStarted = new TaskCompletionSource<bool>();
+        var release = new TaskCompletionSource<bool>();
+        var run = WorkerRunner.RunBothAsync(
+            async () => { firstStarted.TrySetResult(true); await release.Task; },
+            async () => { secondStarted.TrySetResult(true); await release.Task; });
+        var bothStarted = await Task.WhenAny(
+            Task.WhenAll(firstStarted.Task, secondStarted.Task), Task.Delay(5000));
+        Check(bothStarted != null && firstStarted.Task.IsCompleted && secondStarted.Task.IsCompleted,
+            "printing and retry workers start together");
+        release.TrySetResult(true);
+        await run;
     }
 
     private sealed class TestHub : Hub
