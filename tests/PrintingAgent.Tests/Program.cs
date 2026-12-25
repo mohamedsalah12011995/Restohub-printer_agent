@@ -3,6 +3,8 @@ using PrintingAgent;
 using PrintingAgent.Models;
 using System;
 using System.Threading.Tasks;
+using System.IO;
+using System.Linq;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.TestHost;
@@ -65,6 +67,7 @@ internal static class Program
               RetryPolicy.DelayForAttempt(4) == TimeSpan.FromSeconds(60),
             "printer retry backoff increases and is capped");
 
+        CheckDurableQueue();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -113,6 +116,45 @@ internal static class Program
             "printing and retry workers start together");
         release.TrySetResult(true);
         await run;
+    }
+
+    private static void CheckDurableQueue()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-agent-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "queue.json");
+        Func<string,string> protect = v => "protected:" + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(v));
+        Func<string,string> unprotect = v => System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(v.Substring(10)));
+        var now = DateTime.UtcNow;
+        var job = new DurablePrintJob { Id = Guid.NewGuid(), OrderId = 9, CompanyId = 1, BranchId = 2,
+            PrinterId = 3, Priority = 10, LeaseToken = "lease-secret", LeaseExpiresAtUtc = now.AddMinutes(2),
+            CreatedAtUtc = now, IdempotencyKey = "v1:order:9:printer:3:copy:1:reason:OrderCreated" };
+        var queue = new DurablePrintQueue(path, protect, unprotect);
+        Check(queue.UpsertClaimed(job, now) && !File.ReadAllText(path).Contains("lease-secret"),
+            "durable queue persists claimed job without plain lease token");
+        Check(queue.UpsertClaimed(job, now) && queue.Snapshot().Count == 1,
+            "duplicate claimed job dedupes by id/idempotency key");
+        queue.Transition(job.Id, LocalPrintStates.PrintedPendingAck, now, whatsAppPending: true);
+        Check(!queue.RemoveCompleted(job.Id), "PrintedPendingAck job is not removed before ACK");
+        var recovered = new DurablePrintQueue(path, protect, unprotect);
+        var due = recovered.Due(now);
+        Check(due.Count == 1 && due[0].State == LocalPrintStates.PrintedPendingAck &&
+              recovered.LeaseToken(due[0]) == "lease-secret",
+            "crash recovery keeps PrintedPendingAck for ACK retry, not reprint");
+        recovered.Transition(job.Id, LocalPrintStates.PrintedAcked, now);
+        Check(!recovered.RemoveCompleted(job.Id), "acked job retained while WhatsApp is pending");
+        recovered.MarkWhatsAppSent(job.Id, now);
+        Check(recovered.RemoveCompleted(job.Id) && recovered.Snapshot().Count == 0,
+            "job removed only after Printed ACK and WhatsApp completion");
+        var ambiguous = new DurablePrintJob { Id = Guid.NewGuid(), OrderId = 10, LeaseToken = "x",
+            CreatedAtUtc = now, IdempotencyKey = "k2" };
+        recovered.UpsertClaimed(ambiguous, now);
+        recovered.Transition(ambiguous.Id, LocalPrintStates.Printing, now);
+        var afterCrash = new DurablePrintQueue(path, protect, unprotect);
+        Check(afterCrash.Snapshot().Single().State == LocalPrintStates.Ambiguous &&
+              afterCrash.Due(now).Count == 0,
+            "restart during Printing becomes Ambiguous and is not auto-reprinted");
+        Directory.Delete(dir, true);
     }
 
     private sealed class TestHub : Hub
