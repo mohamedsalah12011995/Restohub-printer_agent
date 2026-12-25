@@ -54,6 +54,11 @@ internal static class Program
         restored.RestoreToken(_ => Jwt);
         Check(restored.Token == Jwt && restored.Password == string.Empty && !restored.IsAuth,
             "stored auth restores token in memory only and requires login");
+        var dedupe = new PrintDedupe(TimeSpan.FromSeconds(5));
+        var now = DateTimeOffset.UtcNow;
+        Check(dedupe.TryAccept(42, now) && !dedupe.TryAccept(42, now.AddSeconds(1)) &&
+              dedupe.TryAccept(43, now.AddSeconds(1)) && dedupe.TryAccept(42, now.AddSeconds(6)),
+            "duplicate Print burst is ignored only inside the short window");
         Check(RetryPolicy.DelayForAttempt(1) == TimeSpan.FromSeconds(5) &&
               RetryPolicy.DelayForAttempt(2) == TimeSpan.FromSeconds(15) &&
               RetryPolicy.DelayForAttempt(3) == TimeSpan.FromSeconds(30) &&

@@ -158,8 +158,16 @@ namespace PrintingAgent
 
         }
 
+        private static readonly PrintDedupe _printDedupe = new PrintDedupe(TimeSpan.FromSeconds(5));
+
         private async Task EnqueuePrintAsync(int orderId)
         {
+            if (!_printDedupe.TryAccept(orderId, DateTimeOffset.UtcNow))
+            {
+                logs.Add(new LogEx("Print", $"Duplicate Print ignored for order #{orderId}", DateTime.Now));
+                return;
+            }
+
             await _printChannel.Writer.WriteAsync((orderId, 1));
             ChangeGridData(
                 dgv1,

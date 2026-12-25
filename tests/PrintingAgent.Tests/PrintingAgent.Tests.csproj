@@ -14,6 +14,7 @@
     <Compile Include="..\..\PrintingAgent\WorkerRunner.cs" Link="WorkerRunner.cs" />
     <Compile Include="..\..\PrintingAgent\RetryPolicy.cs" Link="RetryPolicy.cs" />
     <Compile Include="..\..\PrintingAgent\Models\Auth.cs" Link="Auth.cs" />
+    <Compile Include="..\..\PrintingAgent\PrintDedupe.cs" Link="PrintDedupe.cs" />
     <Compile Include="..\..\PrintingAgent\Models\ApiResult.cs" Link="ApiResult.cs" />
     <Compile Include="..\..\PrintingAgent\Models\Order\OrderRDLC.cs" Link="OrderRDLC.cs" />
   </ItemGroup>
