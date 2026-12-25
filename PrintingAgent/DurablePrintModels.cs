@@ -1,0 +1,84 @@
+using System;
+using System.Collections.Generic;
+using Newtonsoft.Json;
+
+namespace PrintingAgent
+{
+    public class PrintJobWakeup
+    {
+        public Guid JobId { get; set; }
+        public int OrderId { get; set; }
+        public int Version { get; set; }
+    }
+
+    public class DurablePrintJob
+    {
+        public Guid Id { get; set; }
+        public int OrderId { get; set; }
+        public int CompanyId { get; set; }
+        public int BranchId { get; set; }
+        public int? DepartmentId { get; set; }
+        public int? PrinterId { get; set; }
+        public int CopyNumber { get; set; }
+        public string Reason { get; set; }
+        public int Priority { get; set; }
+        public string Status { get; set; }
+        public int AttemptCount { get; set; }
+        [JsonProperty("leaseToken")]
+        public string LeaseToken { get; set; }
+        // Claim responses deserialize the lease; local queue serialization
+        // must never persist it in plaintext (ProtectedLeaseToken is used).
+        public bool ShouldSerializeLeaseToken() => false;
+        public DateTime? LeaseExpiresAtUtc { get; set; }
+        public DateTime CreatedAtUtc { get; set; }
+        public string IdempotencyKey { get; set; }
+    }
+
+    public class ClaimPrintJobsResponse
+    {
+        public List<DurablePrintJob> Jobs { get; set; } = new List<DurablePrintJob>();
+    }
+
+    public class PrintHeartbeatResponse
+    {
+        public DateTime ServerTimeUtc { get; set; }
+        public int PendingCount { get; set; }
+        public int BranchId { get; set; }
+    }
+
+    public class PairPrintDeviceResponse
+    {
+        public Guid DeviceId { get; set; }
+        public string DeviceCredential { get; set; }
+        public int CompanyId { get; set; }
+        public int BranchId { get; set; }
+        public List<int> AllowedPrinterIds { get; set; } = new List<int>();
+        public List<int> AllowedDepartmentIds { get; set; } = new List<int>();
+    }
+
+    public static class LocalPrintStates
+    {
+        public const string Claimed = "Claimed";
+        public const string Received = "Received";
+        public const string Printing = "Printing";
+        public const string Spooled = "Spooled";
+        public const string PrintedPendingAck = "PrintedPendingAck";
+        public const string PrintedAcked = "PrintedAcked";
+        public const string Failed = "Failed";
+        public const string DeadLetter = "DeadLetter";
+        public const string Ambiguous = "Ambiguous";
+        public const string Superseded = "Superseded";
+    }
+
+    public class LocalPrintJob
+    {
+        public DurablePrintJob Job { get; set; }
+        public string State { get; set; }
+        public string ProtectedLeaseToken { get; set; }
+        public DateTime UpdatedAtUtc { get; set; }
+        public DateTime? NextAttemptAtUtc { get; set; }
+        public string LastError { get; set; }
+        public bool WhatsAppPending { get; set; }
+        public bool WhatsAppSent { get; set; }
+    }
+}
