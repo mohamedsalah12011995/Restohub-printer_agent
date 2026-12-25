@@ -302,4 +302,23 @@ namespace PrintingAgent
             catch (Exception ex) { log?.Invoke(ex); return false; }
         }
     }
+
+    public class DurableRecordDescriptor
+    {
+        public string PrinterKey { get; set; }
+        public bool IsDefault { get; set; }
+        public int OrderId { get; set; }
+        public List<int> ItemIds { get; set; }
+    }
+
+    /// <summary>Call-site record-key construction, compiled in harness.</summary>
+    public static class DurableRecordKeys
+    {
+        public static List<string> ForRecords(LocalPrintJob local,
+            IEnumerable<DurableRecordDescriptor> records) =>
+            (records ?? Enumerable.Empty<DurableRecordDescriptor>())
+                .Select((record, index) => DurableRecordKey.For(local, index,
+                    record.PrinterKey, record.IsDefault, record.OrderId, record.ItemIds))
+                .ToList();
+    }
 }

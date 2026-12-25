@@ -30,7 +30,7 @@ physical paper exited a printer.
 Request:
 
 ```json
-{ "maxJobs": 10, "agentCode": "…", "deviceId": "…", "deviceCredential": "…" }
+{ "maxJobs": 10, "agentCode": "…", "deviceId": "33333333-3333-3333-3333-333333333333", "deviceCredential": "…" }
 ```
 
 Response `200`:
@@ -38,10 +38,10 @@ Response `200`:
 ```json
 {
   "jobs": [{
-    "id": 123, "orderId": 456, "companyId": 1, "branchId": 2,
+    "id": "11111111-1111-1111-1111-111111111111", "orderId": 456, "companyId": 1, "branchId": 2,
     "departmentId": 3, "printerId": 4, "copyNumber": 1,
     "reason": "OrderCreated", "priority": 10, "status": "Claimed",
-    "attemptCount": 1, "printAttemptId": "attempt-guid",
+    "attemptCount": 1, "printAttemptId": "22222222-2222-2222-2222-222222222222",
     "leaseToken": "opaque", "leaseExpiresAtUtc": "2026-12-25T20:00:00Z",
     "createdAtUtc": "2026-12-25T19:58:00Z",
     "idempotencyKey": "order:456:printer:4:copy:1:v1",
@@ -52,8 +52,11 @@ Response `200`:
 ```
 
 - Claim is atomic: two agents/devices cannot claim the same job/attempt.
-- Every claim/reissue creates a **new `printAttemptId`**. The agent resets
-  `PaperStarted` and all attempt-scoped progress when it changes.
+- `id`, `deviceId`, and `printAttemptId` are **Guid strings**, never integers.
+- Every claim/reissue creates a **new, non-null `printAttemptId`**. It is
+  **mandatory**: the agent rejects a claimed job with null/empty attempt
+  before queueing/printing because attempt reset (N1) depends on it. The
+  agent resets marker/ACK/bytes and all attempt-scoped progress when it changes.
 - Priority order: higher `priority` first, then department/printer, then
   oldest `createdAtUtc`.
 - Replacement-device pairing must fence/revoke the old device for that
@@ -63,12 +66,16 @@ Response `200`:
 ## Lease duration, renewal, attempts, dead-letter
 
 - **Lease duration: 120 seconds** from claim/renew (server time).
-- Agent renews during printing when about **40 seconds** remain, checking
-  every **30 seconds** (and sooner for short leases). Renewal is
-  `POST api/PrintJobs/{id}/lease/renew` with
+- Agent renews during printing every
+  `min(30s, max(5s, remainingLease/3))`, matching the shipped code.
+  Renewal is `POST api/PrintJobs/{id}/lease/renew` with
   `{leaseToken, printAttemptId, agentCode, deviceId, deviceCredential}` and
-  returns the full job object above with new `leaseExpiresAtUtc` and
-  `serverTimeUtc`. Stale lease/attempt = **409**, no mutation.
+  returns the full job object above with new `leaseExpiresAtUtc`,
+  `serverTimeUtc`, and a **mandatory `leaseToken`**. Renew **may rotate**
+  the lease token; if it does, the old token is invalid immediately and
+  the agent stores/uses only the latest token for subsequent ACK/renew.
+  ACK responses may likewise rotate by returning `leaseToken`.
+  Stale lease/attempt = **409**, no mutation.
 - **Max attempts: 5** automatic attempts. `Failed` (no byte written) uses
   backoff **5s, 15s, 30s, 60s**, then the job becomes `DeadLetter`.
 - Paper-started attempts **never** auto-retry or auto-reclaim, regardless of
@@ -83,21 +90,31 @@ Request:
 ```json
 {
   "leaseToken": "opaque", "stage": "PaperStarted",
-  "printAttemptId": "attempt-guid", "paperStarted": true,
+  "printAttemptId": "22222222-2222-2222-2222-222222222222", "paperStarted": true,
   "error": null, "agentCode": "…",
-  "deviceId": "…", "deviceCredential": "…"
+  "deviceId": "33333333-3333-3333-3333-333333333333", "deviceCredential": "…"
 }
 ```
 
-Response `200` (the agent branches on `status`):
+Response `200`:
 
 ```json
-{ "id": 123, "status": "Printing", "serverTimeUtc": "2026-12-25T19:58:06Z" }
+{ "id": "11111111-1111-1111-1111-111111111111", "status": "Printing", "paperStarted": true,
+  "leaseToken": "current-or-rotated-token",
+  "serverTimeUtc": "2026-12-25T19:58:06Z" }
 ```
 
-`status` is one of `Claimed|Received|Printing|Spooled|Printed|Failed|
-Returned|Ambiguous|DeadLetter`. When a `Failed` ACK exhausts attempts the
-server returns `{ "id": "job-guid", "status": "DeadLetter", "serverTimeUtc": … }`.
+`status` is the **resulting job status after the stage**, not an echo of
+the stage name. Required mapping: `Received→Received`,
+`Printing→Printing`, `PaperStarted→Printing` with `paperStarted=true`,
+`Spooled→Spooled`, `Printed→Printed`, `Failed→Failed|DeadLetter`,
+`Returned→Returned`. The agent branches on `Failed` returning
+`status:"DeadLetter"`. `status` is one of
+`Claimed|Received|Printing|Spooled|Printed|Failed|Returned|Ambiguous|DeadLetter`.
+An **unknown stage must be rejected** (400) with no mutation; it must
+never be treated as accepted. This is the deployment trap for an old
+backend that does not know `PaperStarted`. When a `Failed` ACK exhausts attempts the
+server returns `{ "id": "11111111-1111-1111-1111-111111111111", "status": "DeadLetter", "serverTimeUtc": … }`.
 The agent does not retry it and retains the local DeadLetter record for
 30 days for audit, then prunes it; unresolved Ambiguous is never pruned.
 
@@ -107,9 +124,21 @@ paper-started marker after the local queue flush and **before the first
 printer byte**) → `Spooled` → `Printed`. Terminal/operator stages:
 `Failed`, `Returned`.
 
-- The agent writes **no byte** until the `PaperStarted` ACK is accepted.
-  `PaperStarted` 409 ⇒ no byte, job superseded locally. Other PaperStarted
-  ACK failure ⇒ no byte, job held `Ambiguous` for operator resolution.
+- With `RequirePaperStartedAck=true` (default), the agent writes **no byte**
+  until the `PaperStarted` ACK is accepted. Local state separates
+  `paperMarkerWritten` (before ACK), `paperStartedAckAccepted`, and
+  `paperBytesWritten` (persisted just before first byte). Marker-only
+  means zero bytes. `PaperStarted` 409 ⇒ no byte, job superseded locally.
+  Other PaperStarted ACK failure ⇒ no byte, job held marker-only
+  `Ambiguous` for audited no-paper retry/operator resolution.
+- `RequirePaperStartedAck=false` is an explicit temporary compatibility
+  mode for a backend without `PaperStarted`: no such stage is sent, the
+  local marker still precedes bytes, but the server has no mid-print
+  fencing signal and the duplicate window is wider.
+- **`PaperStarted` is idempotent** for the same job + `printAttemptId` +
+  current lease: repeating it after ACK loss returns
+  `200 {status:"Printing",paperStarted:true}` and creates no copy.
+  A stale attempt/lease still returns 409.
 - **Stale lease/attempt = HTTP 409 at every stage**, including `Printed`,
   `PaperStarted`, and lease renewal. A 409 must not mutate the job.
 - **`Printed` is idempotent** for the same job + `printAttemptId`: repeating
@@ -119,16 +148,18 @@ printer byte**) → `Spooled` → `Printed`. Terminal/operator stages:
 - Once `PaperStarted`/`Spooled` is accepted, lease expiry alone must not
   make the job claimable. It becomes `Ambiguous` requiring operator action.
 - `Returned` is an explicit audited operator decision. Response:
-  `200 { "id": 123, "status": "Returned", "serverTimeUtc": … }`. The job
+  `200 { "id": "11111111-1111-1111-1111-111111111111", "status": "Returned", "serverTimeUtc": … }`. The job
   keeps the **same job `id`** when reissued; reissue assigns a new
   `printAttemptId`, new lease, and an audit record (operator, note, prior
   attempt). It must not create a duplicate job row for the same copy.
 - Operator mark-printed uses `Printed` with saved lease/attempt + audit
   note. Stale lease ⇒ 409, job stays Ambiguous, never auto-reprints.
-- Operator **retry-no-paper** (Ambiguous with `paperStarted=false`) is an
-  agent-local audited action: it renews the lease first (409 ⇒ stays
-  Ambiguous), then reprints the **same attempt** once. It does not depend
-  on `Returned`. It is refused when `paperStarted=true`.
+- Operator **retry-no-paper** (Ambiguous with `paperBytesWritten=false`,
+  including marker-only ACK failure) is an agent-local audited action:
+  per-job in-flight gate, renew lease first (409 ⇒ stays Ambiguous),
+  conditional Ambiguous-only transition, then reprints the **same attempt**
+  once. It does not depend on `Returned`. It is refused once bytes may
+  have been written.
 
 ## Heartbeat
 
@@ -138,7 +169,7 @@ Request:
 
 ```json
 { "printerStatuses": { "4": "SocketAccepted" }, "agentCode": "…",
-  "deviceId": "…", "deviceCredential": "…" }
+  "deviceId": "33333333-3333-3333-3333-333333333333", "deviceCredential": "…" }
 ```
 
 Response `200`:
@@ -164,7 +195,7 @@ Response `200` (credential shown once, stored hashed server-side):
 
 ```json
 {
-  "deviceId": "device-guid", "deviceCredential": "shown-once",
+  "deviceId": "33333333-3333-3333-3333-333333333333", "deviceCredential": "shown-once",
   "companyId": 1, "branchId": 2,
   "allowedPrinterIds": [4], "allowedDepartmentIds": [3],
   "serverTimeUtc": "2026-12-25T19:58:05Z"
@@ -193,6 +224,15 @@ Therefore the server is the fence:
   or claimed by a fenced device until operator/admin resolution.
 - Admin UI/API must list Ambiguous/dead-letter jobs by company/branch/
   department/printer with attempt history and audited reissue/cancel.
+
+## WhatsApp idempotency
+
+Durable WhatsApp is sent only after Printed ACK with a stable
+`Idempotency-Key` header and `IdempotencyKey` form field:
+`restohub-whatsapp:{jobId}:{printAttemptId}`, persisted locally before
+sending. The backend/WhatsApp endpoint **must deduplicate** this key and
+return the original result on repeat. If it ignores the key, a crash after
+provider acceptance but before local MarkSent can still duplicate.
 
 ## Idempotency and copies
 
@@ -223,4 +263,14 @@ Therefore the server is the fence:
 12. Claim/ACK/renew/heartbeat responses carry `serverTimeUtc`; lease expiry
     is computed in server time (device clock ±2h cannot break fencing).
 13. Priority claim order: priority, then department/printer, then oldest.
-14. Heartbeat/pair response shapes match this contract exactly.
+14. Heartbeat/pair response shapes match this contract exactly, including
+    Guid `id`/`deviceId`/`printAttemptId` and pair `serverTimeUtc`.
+15. Unknown ACK stage returns 400, mutates nothing, and is never accepted;
+    ACK `status` follows the resulting-status mapping above.
+16. `PaperStarted` repeated with same attempt/lease is idempotent;
+    stale attempt/lease is 409.
+17. Renew token rotation: response carries new `leaseToken`, old token
+    then fails ACK/renew, new token succeeds.
+18. Claim never returns null/empty `printAttemptId`; agent rejection is
+    covered by its harness.
+19. WhatsApp endpoint deduplicates `Idempotency-Key` across repeat sends.
