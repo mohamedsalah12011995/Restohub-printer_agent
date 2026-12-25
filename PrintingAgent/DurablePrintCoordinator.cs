@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -51,6 +52,9 @@ namespace PrintingAgent
 
         public async Task ReconcileAsync(CancellationToken ct)
         {
+            if (_queue.IsCorrupt)
+                throw new InvalidOperationException(
+                    "Local print queue is corrupt and quarantined; claim/printing are blocked.");
             if (!await _gate.WaitAsync(0, ct).ConfigureAwait(false)) return;
             try
             {
@@ -66,6 +70,39 @@ namespace PrintingAgent
                     await ProcessAsync(job, ct).ConfigureAwait(false);
             }
             finally { _gate.Release(); }
+        }
+
+        public async Task<bool> ResolveAmbiguousAsPrintedAsync(Guid jobId,
+            string operatorName, string note, CancellationToken ct)
+        {
+            var local = _queue.Snapshot().FirstOrDefault(j => j.Job.Id == jobId);
+            if (local == null || local.State != LocalPrintStates.Ambiguous) return false;
+            await _api.AckAsync(jobId, _queue.LeaseToken(local), "Printed",
+                "Operator confirmed printed: " + note, ct, local.Job.PrintAttemptId, true)
+                .ConfigureAwait(false);
+            _queue.RecordOperatorResolution(jobId,
+                "MarkedPrintedBy:" + operatorName, note,
+                LocalPrintStates.PrintedAcked, DateTime.UtcNow, _sendWhatsApp != null);
+            local.State = LocalPrintStates.PrintedAcked;
+            local.WhatsAppPending = _sendWhatsApp != null;
+            await FinishWhatsAppAsync(local, ct).ConfigureAwait(false);
+            return true;
+        }
+
+        public async Task<bool> ReturnAmbiguousToServerAsync(Guid jobId,
+            string operatorName, string note, CancellationToken ct)
+        {
+            var local = _queue.Snapshot().FirstOrDefault(j => j.Job.Id == jobId);
+            if (local == null || local.State != LocalPrintStates.Ambiguous) return false;
+            // Server contract: Returned is an explicit operator decision that
+            // paper did not exit / may be reissued as a new print attempt.
+            await _api.AckAsync(jobId, _queue.LeaseToken(local), "Returned",
+                "Operator returned ambiguous job: " + note, ct, local.Job.PrintAttemptId, true)
+                .ConfigureAwait(false);
+            _queue.RecordOperatorResolution(jobId,
+                "ReturnedToServerBy:" + operatorName, note,
+                LocalPrintStates.Superseded, DateTime.UtcNow, false);
+            return true;
         }
 
         private async Task ProcessAsync(LocalPrintJob local, CancellationToken ct)

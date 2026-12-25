@@ -225,6 +225,12 @@ namespace PrintingAgent
             _durableCoordinator = new DurablePrintCoordinator(_durableQueue, _durableClient,
                 ExecuteDurableJobAsync, SendDurableWhatsAppAsync,
                 (source, message) => logs.Add(new LogEx(source, message, DateTime.Now)));
+            if (_durableQueue.IsCorrupt)
+            {
+                var message = "Local print queue is corrupt and quarantined; claim/printing are blocked. Open Print queue to recover.";
+                logs.Add(new LogEx("DurableQueue", message + " " + _durableQueue.CorruptQuarantinePath, DateTime.Now));
+                this.Invoke(() => { ChangeLabelInfo(statusLb, message); MessageBox.Show(message); });
+            }
         }
 
         private async Task DurablePollLoopAsync(CancellationToken token)
@@ -868,6 +874,7 @@ namespace PrintingAgent
                 };
                 var menu = new ContextMenuStrip();
                 menu.Items.Add("Show", null, (s, e) => { Show(); WindowState = FormWindowState.Normal; Activate(); });
+                menu.Items.Add("Print queue", null, async (s, e) => await ShowDurableQueueAsync());
                 menu.Items.Add("Exit", null, (s, e) => { _trayIcon.Visible = false; Application.Exit(); });
                 _trayIcon.ContextMenuStrip = menu;
                 _trayIcon.DoubleClick += (s, e) => { Show(); WindowState = FormWindowState.Normal; Activate(); };
@@ -943,10 +950,22 @@ namespace PrintingAgent
             PausePrinting = true;
         }
 
-        private void button1_Click(object sender, EventArgs e)
+        private async void button1_Click(object sender, EventArgs e)
         {
+            if (Setting.DurableJobsEnabled)
+            {
+                await ShowDurableQueueAsync();
+                return;
+            }
             PrintTest printTest = new PrintTest();
             printTest.ShowDialog();
+        }
+
+        private async Task ShowDurableQueueAsync()
+        {
+            if (_durableCoordinator == null) await InitDurableAsync();
+            using (var form = new DurableQueueForm(_durableQueue, _durableCoordinator))
+                form.ShowDialog(this);
         }
     }
 }
