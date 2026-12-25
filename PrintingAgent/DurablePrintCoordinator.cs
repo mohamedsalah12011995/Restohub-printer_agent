@@ -43,18 +43,20 @@ namespace PrintingAgent
         private readonly Action<string, string> _log;
         private readonly TimeSpan? _leaseRenewalInterval;
         private readonly ServerClock _serverClock;
+        private readonly bool _requirePaperStartedAck;
         private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
 
         public DurablePrintCoordinator(DurablePrintQueue queue, IDurablePrintApi api,
             Func<LocalPrintJob, DurableExecutionContext, Task<DurableExecutionResult>> execute,
             Func<LocalPrintJob, CancellationToken, Task<bool>> sendWhatsApp = null,
             Action<string, string> log = null, TimeSpan? leaseRenewalInterval = null,
-            ServerClock serverClock = null)
+            ServerClock serverClock = null, bool requirePaperStartedAck = true)
         {
             _queue = queue; _api = api; _execute = execute;
             _sendWhatsApp = sendWhatsApp; _log = log ?? ((a, b) => { });
             _leaseRenewalInterval = leaseRenewalInterval;
             _serverClock = serverClock ?? new ServerClock();
+            _requirePaperStartedAck = requirePaperStartedAck;
         }
 
         public async Task ReconcileAsync(CancellationToken ct)
@@ -259,10 +261,15 @@ namespace PrintingAgent
                     local.PaperStartedAtUtc = DateTime.UtcNow;
                     try
                     {
-                        await _api.AckAsync(local.Job.Id, lease, "PaperStarted", null,
-                            executeCts.Token, local.Job.PrintAttemptId, true).ConfigureAwait(false);
-                        _queue.MarkPaperWriteStarting(local.Job.Id, DateTime.UtcNow, true);
-                        local.PaperStartedAckAccepted = true;
+                        if (_requirePaperStartedAck)
+                            await _api.AckAsync(local.Job.Id, lease, "PaperStarted", null,
+                                executeCts.Token, local.Job.PrintAttemptId, true).ConfigureAwait(false);
+                        // Require=false is a deliberate compatibility mode for
+                        // a backend without PaperStarted: local marker still
+                        // precedes bytes, but server has no mid-print signal.
+                        _queue.MarkPaperWriteStarting(local.Job.Id, DateTime.UtcNow,
+                            _requirePaperStartedAck);
+                        local.PaperStartedAckAccepted = _requirePaperStartedAck;
                         local.PaperBytesWritten = true;
                     }
                     catch (DurablePrintApiException ex) when (ex.IsConflict)

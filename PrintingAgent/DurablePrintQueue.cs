@@ -78,7 +78,9 @@ namespace PrintingAgent
 
         public bool UpsertClaimed(DurablePrintJob job, DateTime nowUtc)
         {
-            if (IsCorrupt || job == null || job.Id == Guid.Empty) return false;
+            if (IsCorrupt || job == null || job.Id == Guid.Empty ||
+                !job.PrintAttemptId.HasValue || job.PrintAttemptId.Value == Guid.Empty)
+                return false; // printAttemptId is mandatory; N1 reset depends on it.
             lock (_gate)
             {
                 var existing = Find(job);

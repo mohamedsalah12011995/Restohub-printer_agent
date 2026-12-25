@@ -16,6 +16,7 @@ namespace PrintingAgent
         public string WhatsAppSendMessageAPI;
         public string WhatsAppSendDocumentAPI;
         public bool DurableJobsEnabled;
+        public bool RequirePaperStartedAck = true;
         public string PrintJobsAPI = "/api/PrintJobs";
         public int DurablePollSeconds = 15;
         public bool PromptForPairingCode = true;
