@@ -996,22 +996,46 @@ internal static class Program
         var ambQueue = new DurablePrintQueue(Path.Combine(dir, "compat-ambiguous.json"),
             allowMissingPrintAttemptId: true);
         var ambPrints = 0;
+        var ambSignals = new System.Collections.Generic.List<string>();
         var ambCoordinator = new DurablePrintCoordinator(ambQueue, ambApi,
             async (j, context) => { await context.MarkPaperStarted(); ambPrints++;
                 return ambPrints == 1
                     ? DurableExecutionResult.Ambiguous("socket failed after bytes")
                     : DurableExecutionResult.Printed(false); },
-            requirePaperStartedAck: false);
+            requirePaperStartedAck: false,
+            claimRejected: reason => ambSignals.Add(reason));
         await ambCoordinator.ReconcileAsync(CancellationToken.None);
         var sameClaim = NewJob(701); sameClaim.Id = ambJob.Id;
         sameClaim.PrintAttemptId = null; sameClaim.IdempotencyKey = ambJob.IdempotencyKey;
         ambApi.NextJob = sameClaim;
         await ambCoordinator.ReconcileAsync(CancellationToken.None);
+        var sameClaim2 = NewJob(701); sameClaim2.Id = ambJob.Id;
+        sameClaim2.PrintAttemptId = null; sameClaim2.IdempotencyKey = ambJob.IdempotencyKey;
+        ambApi.NextJob = sameClaim2;
+        await ambCoordinator.ReconcileAsync(CancellationToken.None);
         Check(ambPrints == 1 && ambQueue.Snapshot().Single().State == LocalPrintStates.Ambiguous &&
               ambCoordinator.LastRejectedClaimReason == "ambiguous-same-attempt" &&
+              ambCoordinator.RejectedClaimCount == 0 && ambSignals.Count == 0 &&
               !await ambCoordinator.RetryAmbiguousNoPaperAsync(ambJob.Id, "operator",
-                  "no paper", CancellationToken.None),
-            "compat Ambiguous null-attempt never auto-reprints and retry-no-paper is refused");
+                  "no paper", CancellationToken.None) &&
+              ambCoordinator.LastOperatorRefusalReason != null &&
+              ambCoordinator.LastOperatorRefusalReason.Contains("Paper bytes"),
+            "compat Ambiguous null-attempt never auto-reprints; routine same-attempt poll raises no counter/tray signal");
+        // Marker-only null attempt: retry refusal must name the real cause.
+        var reasonJob = NewJob(704); reasonJob.PrintAttemptId = null;
+        var reasonQueue = new DurablePrintQueue(Path.Combine(dir, "compat-retry-reason.json"),
+            allowMissingPrintAttemptId: true);
+        var reasonCoordinator = new DurablePrintCoordinator(reasonQueue,
+            new FakeApi { NextJob = reasonJob },
+            (j, context) => Task.FromResult(DurableExecutionResult.Ambiguous("marker only")),
+            requirePaperStartedAck: false);
+        await reasonCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(!await reasonCoordinator.RetryAmbiguousNoPaperAsync(reasonJob.Id, "operator",
+                  "no paper", CancellationToken.None) &&
+              reasonCoordinator.LastOperatorRefusalReason.Contains("no printAttemptId") &&
+              reasonCoordinator.LastOperatorRefusalReason.Contains("Return-to-server") &&
+              reasonCoordinator.LastOperatorRefusalReason.Contains("Mark-printed"),
+            "compat retry refusal explains missing printAttemptId and Return/Mark-printed exits");
         Check(await ambCoordinator.ReturnAmbiguousToServerAsync(ambJob.Id, "operator",
                   "checked: return for reissue", CancellationToken.None,
                   confirmDuplicateRisk: true) &&
