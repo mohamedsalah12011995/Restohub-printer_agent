@@ -60,14 +60,17 @@ namespace PrintingAgent
             {
                 // ACK/WhatsApp recovery first: these must never reprint.
                 foreach (var job in _queue.Due(DateTime.UtcNow))
-                    await ProcessAsync(job, ct).ConfigureAwait(false);
+                    await ProcessSafelyAsync(job, ct).ConfigureAwait(false);
 
                 var claim = await _api.ClaimAsync(10, ct).ConfigureAwait(false);
                 foreach (var job in claim?.Jobs ?? new System.Collections.Generic.List<DurablePrintJob>())
-                    _queue.UpsertClaimed(job, DateTime.UtcNow);
+                {
+                    try { _queue.UpsertClaimed(job, DateTime.UtcNow); }
+                    catch (Exception ex) { _log("DurablePrint", "Claimed job rejected locally: " + ex.Message); }
+                }
 
                 foreach (var job in _queue.Due(DateTime.UtcNow))
-                    await ProcessAsync(job, ct).ConfigureAwait(false);
+                    await ProcessSafelyAsync(job, ct).ConfigureAwait(false);
             }
             finally { _gate.Release(); }
         }
@@ -105,6 +108,27 @@ namespace PrintingAgent
             return true;
         }
 
+        private async Task ProcessSafelyAsync(LocalPrintJob local, CancellationToken ct)
+        {
+            try { await ProcessAsync(local, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { throw; }
+            catch (DurablePrintApiException ex) when (ex.IsUnauthorized) { throw; }
+            catch (Exception ex)
+            {
+                // One poison job must not stop the branch. Paper-started jobs
+                // are held Ambiguous; pre-paper jobs retry after a delay.
+                _log("DurablePrint", "Job " + local.Job.Id + " isolated: " + ex.Message);
+                var current = _queue.Snapshot().FirstOrDefault(j => j.Job.Id == local.Job.Id);
+                if (current != null && current.State != LocalPrintStates.Ambiguous &&
+                    current.State != LocalPrintStates.PrintedPendingAck &&
+                    current.State != LocalPrintStates.PrintedAcked)
+                    _queue.Transition(local.Job.Id,
+                        current.PaperStarted ? LocalPrintStates.Ambiguous : LocalPrintStates.Claimed,
+                        DateTime.UtcNow, ex.Message,
+                        current.PaperStarted ? (DateTime?)null : DateTime.UtcNow.AddSeconds(30));
+            }
+        }
+
         private async Task ProcessAsync(LocalPrintJob local, CancellationToken ct)
         {
             var now = DateTime.UtcNow;
@@ -138,6 +162,13 @@ namespace PrintingAgent
                     "Claim conflict; another agent owns the lease.");
                 return;
             }
+            catch (DurablePrintApiException ex) when (ex.IsUnauthorized) { throw; }
+            catch (Exception ex)
+            {
+                _queue.Transition(local.Job.Id, LocalPrintStates.Claimed, DateTime.UtcNow,
+                    "Received ACK failed: " + ex.Message, DateTime.UtcNow.AddSeconds(30));
+                return;
+            }
             _queue.Transition(local.Job.Id, LocalPrintStates.Received, DateTime.UtcNow);
 
             DurableExecutionResult result;
@@ -149,7 +180,15 @@ namespace PrintingAgent
                     "Lease lost before printing.");
                 return;
             }
-            catch (Exception ex) { _log("DurablePrint", "Printing ACK failed: " + ex.Message); }
+            catch (DurablePrintApiException ex) when (ex.IsUnauthorized) { throw; }
+            catch (Exception ex)
+            {
+                // Do not write paper if the server did not accept Printing
+                // for this lease/attempt.
+                _queue.Transition(local.Job.Id, LocalPrintStates.Received, DateTime.UtcNow,
+                    "Printing ACK failed: " + ex.Message, DateTime.UtcNow.AddSeconds(30));
+                return;
+            }
 
             var context = new DurableExecutionContext
             {
