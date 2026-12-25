@@ -21,7 +21,7 @@ namespace PrintingAgent
         {
             try
             {
-                foreach (LogEx lex in Main.status)
+                foreach (LogEx lex in Main.status.Snapshot())
                 {
                     dataGridView1.Rows.Add(lex.function, lex.message, lex.time);
                 }
