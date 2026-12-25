@@ -37,6 +37,7 @@ namespace PrintingAgent
             buttons.Controls.Add(Button("Refresh", (s, e) => RefreshList()));
             buttons.Controls.Add(Button("Mark Ambiguous printed", async (s, e) => await ResolveAsync(true)));
             buttons.Controls.Add(Button("Return Ambiguous to server", async (s, e) => await ResolveAsync(false)));
+            buttons.Controls.Add(Button("Retry Ambiguous (no paper printed)", async (s, e) => await RetryNoPaperAsync()));
             buttons.Controls.Add(Button("Restore queue backup", (s, e) => RestoreBackup()));
             buttons.Controls.Add(Button("Acknowledge corrupt queue", (s, e) => AcknowledgeCorrupt()));
 
@@ -106,6 +107,28 @@ namespace PrintingAgent
                     ? await _coordinator.ResolveAmbiguousAsPrintedAsync(jobId.Value, Environment.UserName, _note.Text, CancellationToken.None)
                     : await _coordinator.ReturnAmbiguousToServerAsync(jobId.Value, Environment.UserName, _note.Text, CancellationToken.None);
                 MessageBox.Show(this, ok ? "Resolution recorded." : "Selected job is not Ambiguous.");
+            }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message); }
+            RefreshList();
+        }
+
+
+        private async System.Threading.Tasks.Task RetryNoPaperAsync()
+        {
+            var jobId = SelectedJobId();
+            if (jobId == null || !RequireNote()) return;
+            var job = _queue.Snapshot().FirstOrDefault(j => j.Job.Id == jobId.Value);
+            if (job == null || job.State != "Ambiguous" || job.PaperStarted)
+            { MessageBox.Show(this, "Retry is only for Ambiguous jobs with Paper started = no."); return; }
+            if (MessageBox.Show(this,
+                    "Confirm NO paper was printed for this job and retry the same attempt?",
+                    "Operator decision", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+            try
+            {
+                var ok = await _coordinator.RetryAmbiguousNoPaperAsync(
+                    jobId.Value, Environment.UserName, _note.Text, CancellationToken.None);
+                MessageBox.Show(this, ok ? "Retry recorded and reconciliation started." :
+                    "Lease could not be renewed; job remains Ambiguous.");
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message); }
             RefreshList();

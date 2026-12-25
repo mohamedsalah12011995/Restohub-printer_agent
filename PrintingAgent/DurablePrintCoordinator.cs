@@ -112,6 +112,31 @@ namespace PrintingAgent
             return true;
         }
 
+
+        public async Task<bool> RetryAmbiguousNoPaperAsync(Guid jobId,
+            string operatorName, string note, CancellationToken ct)
+        {
+            var local = _queue.Snapshot().FirstOrDefault(j => j.Job.Id == jobId);
+            if (local == null || local.State != LocalPrintStates.Ambiguous ||
+                local.PaperStarted) return false;
+            // Operator asserts no paper exited and the durable marker agrees.
+            // Renew fencing first; only then make the same attempt due again.
+            // This does not depend on server Returned being implemented.
+            try
+            {
+                var renewed = await _api.RenewLeaseAsync(jobId, _queue.LeaseToken(local),
+                    local.Job.PrintAttemptId, ct).ConfigureAwait(false);
+                if (renewed != null) _queue.UpdateLease(renewed);
+            }
+            catch (DurablePrintApiException ex) when (ex.IsConflict) { return false; }
+            _queue.RecordOperatorResolution(jobId,
+                "RetryNoPaperBy:" + operatorName, note,
+                LocalPrintStates.Claimed, DateTime.UtcNow, false);
+            _log("DurablePrint", "Operator retry for Ambiguous no-paper job " + jobId);
+            await ReconcileAsync(ct).ConfigureAwait(false);
+            return true;
+        }
+
         private async Task ProcessSafelyAsync(LocalPrintJob local, CancellationToken ct)
         {
             try { await ProcessAsync(local, ct).ConfigureAwait(false); }

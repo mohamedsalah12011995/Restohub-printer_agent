@@ -80,6 +80,7 @@ namespace PrintingAgent
         private NotifyIcon _trayIcon;
         private readonly AuthRecoveryState _authRecovery = new AuthRecoveryState();
         private int _authPromptOpen;
+        private readonly AmbiguousSignalTracker _ambiguousSignal = new AmbiguousSignalTracker();
 
 
 
@@ -216,7 +217,8 @@ namespace PrintingAgent
             if (_printDevice == null && Setting.PromptForPairingCode)
                 await PairDeviceAsync();
             _durableQueue = new DurablePrintQueue(DurablePrintQueue.DefaultPath(),
-                DeviceCredentialStore.ProtectText, DeviceCredentialStore.UnprotectText);
+                DeviceCredentialStore.ProtectText, DeviceCredentialStore.UnprotectText,
+                (source, message) => { logs.Add(new LogEx(source, message, DateTime.Now)); AgentLog.Write(source, message); });
             _durableCoordinator = new DurablePrintCoordinator(_durableQueue, _durableClient,
                 ExecuteDurableJobAsync, SendDurableWhatsAppAsync,
                 (source, message) => logs.Add(new LogEx(source, message, DateTime.Now)));
@@ -226,6 +228,27 @@ namespace PrintingAgent
                 logs.Add(new LogEx("DurableQueue", message + " " + _durableQueue.CorruptQuarantinePath, DateTime.Now));
                 this.Invoke(() => { ChangeLabelInfo(statusLb, message); MessageBox.Show(message); });
             }
+            NotifyAmbiguousIfNeeded();
+        }
+
+        private void NotifyAmbiguousIfNeeded()
+        {
+            if (_durableQueue == null) return;
+            var ambiguous = _durableQueue.Snapshot()
+                .Where(j => j.State == LocalPrintStates.Ambiguous).ToList();
+            if (!_ambiguousSignal.ShouldNotify(ambiguous.Select(j => j.Job.Id))) return;
+            var message = ambiguous.Count + " Ambiguous print job(s) need an operator decision. Open Print queue.";
+            logs.Add(new LogEx("DurableQueue", message, DateTime.Now));
+            AgentLog.Write("DurableQueue", message);
+            this.Invoke(() =>
+            {
+                ChangeLabelInfo(statusLb, message);
+                if (_trayIcon != null)
+                {
+                    _trayIcon.Text = "RestoHub Printing Agent - " + ambiguous.Count + " Ambiguous";
+                    _trayIcon.ShowBalloonTip(10000, "Ambiguous print jobs", message, ToolTipIcon.Warning);
+                }
+            });
         }
 
         private async Task<bool> PairDeviceAsync()
@@ -286,7 +309,7 @@ namespace PrintingAgent
             while (!token.IsCancellationRequested)
             {
                 var delay = TimeSpan.FromSeconds(seconds);
-                try { await ReconcileDurableAsync("Poll"); _authRecovery.RecordSuccess(); }
+                try { await ReconcileDurableAsync("Poll"); _authRecovery.RecordSuccess(); NotifyAmbiguousIfNeeded(); }
                 catch (DurablePrintApiException ex) when (ex.IsUnauthorized)
                 {
                     delay = await HandleUnauthorizedAsync("Poll");
