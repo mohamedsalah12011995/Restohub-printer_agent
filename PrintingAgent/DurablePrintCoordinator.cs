@@ -192,6 +192,7 @@ namespace PrintingAgent
                 return;
             }
 
+            var renewalConflict = new bool[1];
             using (var executeCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
             var context = new DurableExecutionContext
@@ -204,7 +205,7 @@ namespace PrintingAgent
                     local.PaperStartedAtUtc = DateTime.UtcNow;
                 }
             };
-            var renewal = RenewLeaseLoopAsync(local, executeCts);
+            var renewal = RenewLeaseLoopAsync(local, executeCts, renewalConflict);
             try { result = await _execute(local, context).ConfigureAwait(false); }
             catch (Exception ex)
             {
@@ -219,6 +220,9 @@ namespace PrintingAgent
             }
 
             }
+            if (renewalConflict[0] && result.Outcome == DurablePrintOutcome.Printed)
+                result = DurableExecutionResult.Ambiguous(
+                    "Lease renewal conflict during printing; operator reconciliation required.");
             if (result.Outcome == DurablePrintOutcome.Ambiguous || local.PaperStarted &&
                 result.Outcome == DurablePrintOutcome.Failed)
             {
@@ -262,7 +266,7 @@ namespace PrintingAgent
         }
 
         private async Task RenewLeaseLoopAsync(LocalPrintJob local,
-            CancellationTokenSource executeCts)
+            CancellationTokenSource executeCts, bool[] renewalConflict)
         {
             var interval = _leaseRenewalInterval ?? TimeSpan.FromSeconds(30);
             if (local.Job.LeaseExpiresAtUtc.HasValue)
@@ -289,6 +293,7 @@ namespace PrintingAgent
                 }
                 catch (DurablePrintApiException ex) when (ex.IsConflict)
                 {
+                    renewalConflict[0] = true;
                     _log("DurablePrint", "Lease renewal conflict for job " + local.Job.Id);
                     if (!local.PaperStarted) executeCts.Cancel();
                     return;
