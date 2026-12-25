@@ -71,6 +71,12 @@ namespace PrintingAgent
         #region signalr
 
         public HubConnection Connection;
+        private DurablePrintQueue _durableQueue;
+        private DurablePrintClient _durableClient;
+        private DurablePrintCoordinator _durableCoordinator;
+        private StoredPrintDevice _printDevice;
+        private readonly Dictionary<string, byte[]> _logoCache = new Dictionary<string, byte[]>();
+        private readonly Dictionary<string, string> _printerStatuses = new Dictionary<string, string>();
 
 
 
@@ -80,6 +86,8 @@ namespace PrintingAgent
             {
                 if (string.IsNullOrWhiteSpace(auth.Token))
                     throw new InvalidOperationException("401 Unauthorized: login token is missing.");
+                if (Setting.DurableJobsEnabled)
+                    await InitDurableAsync();
 
                 Connection = new HubConnectionBuilder()
                     .WithUrl(Setting.ServerURL + Setting.SignalrURL, options =>
@@ -94,7 +102,16 @@ namespace PrintingAgent
                 // SignalR dispatches by registered arity, so register exactly that contract.
                 Connection.On<int, object>("Print", async (orderId, ignoredPayload) =>
                 {
+                    // Durable mode owns printing via claim; ignoring legacy
+                    // here prevents the same event printing twice.
+                    if (Setting.DurableJobsEnabled) return;
                     await EnqueuePrintAsync(orderId);
+                });
+
+                Connection.On<PrintJobWakeup>("PrintJobWakeup", async wakeup =>
+                {
+                    if (!Setting.DurableJobsEnabled || _durableCoordinator == null) return;
+                    await ReconcileDurableAsync("Wakeup");
                 });
 
                 Connection.On<string>("Register", res =>
@@ -137,9 +154,13 @@ namespace PrintingAgent
                 if (_cts == null || _cts.IsCancellationRequested)
                     _cts = new CancellationTokenSource();
 
-                await WorkerRunner.RunBothAsync(
+                var workers = WorkerRunner.RunBothAsync(
                     () => StartPrintingWorker(_cts.Token),
                     () => StartUnPrintingWorker(_cts.Token));
+                if (Setting.DurableJobsEnabled)
+                    await Task.WhenAll(workers, DurablePollLoopAsync(_cts.Token));
+                else
+                    await workers;
             }
             catch (OperationCanceledException)
             {
@@ -177,6 +198,141 @@ namespace PrintingAgent
                 Color.LightBlue);
         }
 
+        private async Task InitDurableAsync()
+        {
+            _printDevice = DeviceCredentialStore.Load();
+            _durableClient = new DurablePrintClient(Setting.ServerURL, Setting.PrintJobsAPI,
+                () => auth.Token, () => auth.BranchPrintingCode, () => _printDevice);
+            if (_printDevice == null && Setting.PromptForPairingCode)
+            {
+                string code = null;
+                this.Invoke(() =>
+                {
+                    using (var prompt = new PairingPromptForm())
+                        if (prompt.ShowDialog(this) == DialogResult.OK) code = prompt.PairingCode;
+                });
+                if (!string.IsNullOrWhiteSpace(code))
+                {
+                    var paired = await _durableClient.PairAsync(code, Environment.MachineName, CancellationToken.None);
+                    DeviceCredentialStore.Save(paired);
+                    _printDevice = DeviceCredentialStore.Load();
+                    logs.Add(new LogEx("Pairing", "Print device paired for branch " + paired.BranchId, DateTime.Now));
+                }
+            }
+            _durableQueue = new DurablePrintQueue(DurablePrintQueue.DefaultPath(),
+                DeviceCredentialStore.ProtectText, DeviceCredentialStore.UnprotectText);
+            _durableCoordinator = new DurablePrintCoordinator(_durableQueue, _durableClient,
+                ExecuteDurableJobAsync, SendDurableWhatsAppAsync,
+                (source, message) => logs.Add(new LogEx(source, message, DateTime.Now)));
+        }
+
+        private async Task DurablePollLoopAsync(CancellationToken token)
+        {
+            var seconds = Math.Max(5, Math.Min(120, Setting.DurablePollSeconds <= 0 ? 15 : Setting.DurablePollSeconds));
+            while (!token.IsCancellationRequested)
+            {
+                await ReconcileDurableAsync("Poll");
+                try
+                {
+                    await _durableClient.HeartbeatAsync(_printerStatuses, token);
+                }
+                catch (DurablePrintApiException ex) when (ex.IsUnauthorized)
+                {
+                    logs.Add(new LogEx("Heartbeat", "401: session expired or device revoked; re-login/re-pair required.", DateTime.Now));
+                    this.Invoke(() => ChangeLabelInfo(statusLb, "Session expired or device revoked. Please login/re-pair."));
+                    return;
+                }
+                catch (Exception ex) { logs.Add(new LogEx("Heartbeat", ex.Message, DateTime.Now)); }
+                await Task.Delay(TimeSpan.FromSeconds(seconds), token);
+            }
+        }
+
+        private async Task ReconcileDurableAsync(string context)
+        {
+            if (_durableCoordinator == null) return;
+            try { await _durableCoordinator.ReconcileAsync(_cts?.Token ?? CancellationToken.None); }
+            catch (DurablePrintApiException ex) when (ex.IsUnauthorized)
+            {
+                logs.Add(new LogEx(context, "401: session expired or device revoked; queue preserved.", DateTime.Now));
+                this.Invoke(() => ChangeLabelInfo(statusLb, "Session expired or device revoked. Please login/re-pair."));
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception ex) { logs.Add(new LogEx(context, ex.Message, DateTime.Now)); }
+        }
+
+        private async Task<List<PrintRecord>> FetchPrintRecordsAsync(int orderId)
+        {
+            var url = $"{Setting.ServerURL}{Setting.GetOrderRecipeAPI}/{orderId}";
+            var apiRes = JsonConvert.DeserializeObject<PrintResult>(await HttpHelper.Get(url, auth.Token));
+            if (apiRes?.Header?.Success != true)
+                throw new InvalidOperationException(apiRes?.Header?.Message ?? "GetOrderRDLC failed");
+            return apiRes.Data ?? new List<PrintRecord>();
+        }
+
+        private static List<PrintRecord> SelectDurableRecords(List<PrintRecord> records, LocalPrintJob local)
+        {
+            if (!local.Job.PrinterId.HasValue) return records;
+            return records.Where(r => r.Printer?.Id == local.Job.PrinterId.Value).ToList();
+        }
+
+        private async Task<DurableExecutionResult> ExecuteDurableJobAsync(LocalPrintJob local, CancellationToken ct)
+        {
+            var records = SelectDurableRecords(await FetchPrintRecordsAsync(local.Job.OrderId), local);
+            if (records.Count == 0)
+                return DurableExecutionResult.Failed("No print record matches job printer " + local.Job.PrinterId);
+            var whatsAppPending = false;
+            foreach (var record in records)
+            {
+                if (record.Printer.IsDefault != true)
+                    record.PrintData.OrderItems = record.PrintData.OrderItems.Where(x => x.IsPrinted == false).ToList();
+                if (record.PrintData.IsSelfOrder == true)
+                {
+                    whatsAppPending = record.Printer.IsDefault == true &&
+                        !string.IsNullOrEmpty(record.PrintData.CustomerPhone);
+                    continue;
+                }
+                var printed = await SendToPrinter(record, 1, scheduleRetry: false, local.Job);
+                _printerStatuses[(record.Printer.Id?.ToString() ?? record.Printer.IPAddress)] =
+                    printed ? "SocketAccepted" : "OfflineOrFailed";
+                await MarkAsPrinted(local.Job.OrderId, printed, record.Printer.Name ?? record.Printer.IPAddress);
+                if (!printed)
+                    return DurableExecutionResult.Failed("Printer offline or socket write failed: " + record.Printer.IPAddress);
+                await SetPrintedOrderItems(record);
+                if (record.Printer.IsDefault == true && !string.IsNullOrEmpty(record.PrintData.CustomerPhone))
+                    whatsAppPending = true;
+            }
+            return DurableExecutionResult.Printed(whatsAppPending);
+        }
+
+        private async Task<bool> SendDurableWhatsAppAsync(LocalPrintJob local, CancellationToken ct)
+        {
+            var records = SelectDurableRecords(await FetchPrintRecordsAsync(local.Job.OrderId), local);
+            var record = records.FirstOrDefault(r => r.Printer.IsDefault == true);
+            if (record == null || string.IsNullOrEmpty(record.PrintData.CustomerPhone)) return true;
+            var logo = await GetLogoAsync(local.Job, record);
+            if (logo == null) return false;
+            var report = GenerateReport(record, logo);
+            var pdf = report.Render("PDF", GetReportSize(record));
+            var sent = await SendWhatsAppMessage(pdf, new[] { record.PrintData.CustomerPhone },
+                "Order_" + record.PrintData.SerialNo);
+            await MarkAsSended(record.PrintData.Id, sent, record.PrintData.CustomerPhone);
+            return sent;
+        }
+
+        private async Task<byte[]> GetLogoAsync(DurablePrintJob job, PrintRecord record)
+        {
+            var url = record.PrintData.LogoUrl;
+            if (string.IsNullOrWhiteSpace(url)) return null;
+            var key = (job?.CompanyId ?? 0) + "|" + (job?.BranchId ?? record.Printer.BranchId ?? 0) + "|" + url;
+            if (_logoCache.TryGetValue(key, out var cached)) return cached;
+            using (var http = new HttpClient())
+            {
+                var bytes = await http.GetByteArrayAsync(url);
+                _logoCache[key] = bytes;
+                return bytes;
+            }
+        }
+
         private async Task<bool> RegisterAsync(string context)
         {
             try
@@ -185,6 +341,8 @@ namespace PrintingAgent
                     "Register",
                     auth.BranchPrintingCode);
                 connected = true;
+                if (Setting.DurableJobsEnabled)
+                    _ = ReconcileDurableAsync(context);
                 this.Invoke(() =>
                 {
                     ChangeLabelInfo(statusLb, context == "Reconnect" ? "Reconnect - " + result : result);
@@ -305,35 +463,32 @@ namespace PrintingAgent
         }
         private async Task SendWhatsAppForJobAsync(PrintRecord job)
         {
-            if (job.Printer.IsDefault != true || string.IsNullOrEmpty(job.PrintData.CustomerPhone) || imageBytes == null)
+            if (job.Printer.IsDefault != true || string.IsNullOrEmpty(job.PrintData.CustomerPhone))
                 return;
 
-            var report = GenerateReport(job);
+            var logo = await GetLogoAsync(null, job);
+            if (logo == null) return;
+            var report = GenerateReport(job, logo);
             var pdf = report.Render("PDF", GetReportSize(job));
             var sent = await SendWhatsAppMessage(pdf, new[] { job.PrintData.CustomerPhone }, "Order_" + job.PrintData.SerialNo);
             await MarkAsSended(job.PrintData.Id, sent, job.PrintData.CustomerPhone);
         }
 
-        static byte[] imageBytes;
-        private static async Task<bool> SendToPrinter(PrintRecord job,int times)
+        private async Task<bool> SendToPrinter(PrintRecord job,int times, bool scheduleRetry = true, DurablePrintJob durableJob = null)
         {
             try
             {
-                if (imageBytes == null)
-                {
-                    using var http = new HttpClient();
-                    imageBytes = await http.GetByteArrayAsync(job.PrintData.LogoUrl);
-                }
+                var logo = await GetLogoAsync(durableJob, job);
 
                 if (job.PrintData.IsSelfOrder == true)
                     return false;
 
                 var deviceInfo = GetReportSize(job);
-                var report = GenerateReport(job);
+                var report = GenerateReport(job, logo);
                 using (var printer = new NetworkRDLCPrinter(job.Printer.IPAddress, int.Parse(job.Printer.Port), deviceInfo))
                 {
                     var printed = await printer.Print(report);
-                    if (!printed)
+                    if (!printed && scheduleRetry)
                         SchedulePrinterRetry(job, times, "Printer offline or returned false");
                     return printed;
                 }
@@ -341,7 +496,7 @@ namespace PrintingAgent
             catch (Exception ex)
             {
                 logs.Add(new LogEx("SendToPrinter", ex.Message, DateTime.Now));
-                SchedulePrinterRetry(job, times, ex.Message);
+                if (scheduleRetry) SchedulePrinterRetry(job, times, ex.Message);
                 return false;
             }
         }
@@ -393,7 +548,7 @@ namespace PrintingAgent
             return deviceInfo;
         }
 
-        private static LocalReport GenerateReport(PrintRecord job)
+        private static LocalReport GenerateReport(PrintRecord job, byte[] logoBytes)
         {
             LocalReport report = new LocalReport();
             if (job.Printer.IsDefault == true)
@@ -419,7 +574,7 @@ namespace PrintingAgent
                 new ReportParameter("DateCreated", job.PrintData.DateCreated),
                 new ReportParameter("DateTime", job.PrintData.DateTime),
                 new ReportParameter("Car", job.PrintData.Car),
-                new ReportParameter("LogoUrl", Convert.ToBase64String(imageBytes)),
+                new ReportParameter("LogoUrl", Convert.ToBase64String(logoBytes ?? Array.Empty<byte>())),
                 new ReportParameter("CustomerPhone", job.PrintData.CustomerPhone),
                 new ReportParameter("DeliveryPartner", job.PrintData.DeliveryPartner),
                 new ReportParameter("Discount", job.PrintData.Discount),
