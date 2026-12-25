@@ -26,12 +26,28 @@ old agent will not print (by design, that is the cutover).
    when paired, deviceId/deviceCredential.
 3. Persist claimed jobs in the local durable queue under AppData before
    printing. Lease tokens are DPAPI-protected at rest.
-4. ACK `Received` → `Printing` → `Spooled` → `Printed`, or `Failed` for
-   backend backoff/dead-letter. WhatsApp is sent only after `Printed` ACK.
-5. If the Printed ACK fails after printing, the job stays
-   `PrintedPendingAck` and only the ACK/WhatsApp is retried — never a
-   reprint. A restart during `Printing`/`Spooled` becomes `Ambiguous` and
-   needs manual reconciliation rather than an automatic duplicate.
+4. ACK `Received` → `Printing` → `Spooled` → `Printed`. `Failed` means
+   **no byte was written** and is the only automatic-retry outcome.
+   WhatsApp is sent only after `Printed` ACK.
+5. Before the first socket byte, the agent persists a `paperStarted`
+   marker. Partial-page/socket failure after that marker, or a restart
+   during printing, becomes `Ambiguous`: no Failed ACK, no automatic
+   retry/reprint. Use tray **Print queue** to mark it printed or return it
+   to the server with the saved lease/attempt and an operator note.
+6. If the Printed ACK fails after printing, the job stays
+   `PrintedPendingAck` and only the ACK/WhatsApp is retried.
+7. A corrupt local queue is quarantined and blocks claim/printing until an
+   operator restores the backup or acknowledges it with an audit note.
+8. Legacy workers and PrintTest are disabled in durable mode. Socket writes
+   are bounded by `PrinterWriteTimeoutSeconds`; lease renewal and heartbeat
+   run independently of the print gate. 401 keeps loops alive with backoff
+   and offers re-login/re-pair without clearing the queue.
+
+Required backend behavior is specified in
+`docs/durable-printing-server-contract.md` (stale-lease 409 at every stage,
+idempotent Printed ACK, `printAttemptId`, paper-started fencing, Returned
+reissue, lease renewal, replacement-device fencing). Do not cut over until
+that contract is implemented and tested on Test.
 
 `Printed` means the printer socket/spool accepted the job and the backend
 ACK succeeded. Raw TCP cannot prove paper exited; paper/cover/jam sensing
@@ -41,7 +57,7 @@ depends on printer status support and Windows/Test verification.
 
 - Single-instance mutex prevents two agents on one PC.
 - Structured JSON-lines logs under AppData `logs\`, with secret redaction.
-- Tray icon with Show/Exit. `AutoStart=true` adds an HKCU Run entry;
+- Tray icon with Show, Print queue, Re-login / re-pair, and Exit. `AutoStart=true` adds an HKCU Run entry;
   default is false.
 - `ServerURL` must be HTTPS (HTTP only for loopback).
 
