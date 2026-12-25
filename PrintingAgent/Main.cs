@@ -90,19 +90,11 @@ namespace PrintingAgent
                     .AddJsonProtocol()
                     .Build();
 
-                Connection.On<int>("Print", orderId =>
+                // Current backend contract is Print(orderId, orderRDLC), with payload null today.
+                // SignalR dispatches by registered arity, so register exactly that contract.
+                Connection.On<int, object>("Print", async (orderId, ignoredPayload) =>
                 {
-                    this.Invoke(async () =>
-                    {
-                        //  Orders.Enqueue(orderId);
-                        await _printChannel.Writer.WriteAsync((orderId,1));
-                        ChangeGridData(
-                            dgv1,
-                            "NewOrder",
-                            orderId.ToString(),"",
-                            DateTime.Now.ToString(),
-                            Color.LightBlue);
-                    });
+                    await EnqueuePrintAsync(orderId);
                 });
 
                 Connection.On<string>("Register", res =>
@@ -156,6 +148,17 @@ namespace PrintingAgent
                 MessageBox.Show(message);
             }
 
+        }
+
+        private async Task EnqueuePrintAsync(int orderId)
+        {
+            await _printChannel.Writer.WriteAsync((orderId, 1));
+            ChangeGridData(
+                dgv1,
+                "NewOrder",
+                orderId.ToString(), "",
+                DateTime.Now.ToString(),
+                Color.LightBlue);
         }
 
         private async Task<bool> RegisterAsync(string context)
