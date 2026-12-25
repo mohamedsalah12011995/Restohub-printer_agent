@@ -229,7 +229,13 @@ namespace PrintingAgent
                         await Task.Delay(1000, token);
 
                     ChangeGridData(dgv1,$"Retry Printing {order.times}",order.order.PrintData.Id.ToString(),order.order.Printer.Name?? order.order.Printer.IPAddress, DateTime.Now.ToString(),Color.LightBlue);
-                    await SendToPrinter(order.order, order.times);
+                    var success = await SendToPrinter(order.order, order.times);
+                    await MarkAsPrinted(order.order.PrintData.Id, success, order.order.Printer.Name ?? order.order.Printer.IPAddress);
+                    if (success)
+                    {
+                        await SetPrintedOrderItems(order.order);
+                        await SendWhatsAppForJobAsync(order.order);
+                    }
                     await Task.Delay(3000, token);
                 }
             }
@@ -274,17 +280,10 @@ namespace PrintingAgent
                         if (SuccessPrinted)
                             await SetPrintedOrderItems(job);
 
-                        /// send to whatsapp
-                    if (job.Printer.IsDefault == true && !string.IsNullOrEmpty(job.PrintData.CustomerPhone))
-                    {
-
-                        string deviceInfo = GetReportSize(job);
-                        var report = GenerateReport(job);
-                        byte[] pdf = report.Render("PDF", deviceInfo);
-                        var SuccessSend = await SendWhatsAppMessage(pdf, [job.PrintData.CustomerPhone], "Order_" + job.PrintData.SerialNo);
-                        await MarkAsSended(orderId, SuccessSend, job.PrintData.CustomerPhone);
-
-                    }
+                    // Do not tell the customer the receipt is ready when physical printing failed.
+                    // Self-order intentionally skips physical printing, so its digital receipt may still be sent.
+                    if (SuccessPrinted || job.PrintData.IsSelfOrder == true)
+                        await SendWhatsAppForJobAsync(job);
                     //});
                     await Task.Delay(100);
                 }
@@ -296,51 +295,66 @@ namespace PrintingAgent
                 logs.Add(new LogEx("PrintOrderAsync", ex + "", DateTime.Now));
             }
         }
+        private async Task SendWhatsAppForJobAsync(PrintRecord job)
+        {
+            if (job.Printer.IsDefault != true || string.IsNullOrEmpty(job.PrintData.CustomerPhone) || imageBytes == null)
+                return;
+
+            var report = GenerateReport(job);
+            var pdf = report.Render("PDF", GetReportSize(job));
+            var sent = await SendWhatsAppMessage(pdf, new[] { job.PrintData.CustomerPhone }, "Order_" + job.PrintData.SerialNo);
+            await MarkAsSended(job.PrintData.Id, sent, job.PrintData.CustomerPhone);
+        }
+
         static byte[] imageBytes;
         private static async Task<bool> SendToPrinter(PrintRecord job,int times)
         {
-            bool SuccessPrinted = false;
-            if (times > 5)
-            {
-                logs.Add(new LogEx($"PrintOrderAsync", $" Order #{job.PrintData.Id} Failed after 5 attempts", DateTime.Now));
-                FailedPrints.Add(new FailedPrint(job.PrintData.Id, $"Failed From Printer {job.Printer.IPAddress}", DateTime.Now));
-                return false;
-            }
-
-            if (imageBytes == null)
-            {
-                using var http = new HttpClient();
-                imageBytes = await http.GetByteArrayAsync(job.PrintData.LogoUrl);
-            }
-
-          //  await Task.Run(async () =>
-           // {
-
-                string deviceInfo = GetReportSize(job);
-                var report = GenerateReport(job);
             try
             {
-                if (job.PrintData.IsSelfOrder != true)
+                if (imageBytes == null)
                 {
-                    using (NetworkRDLCPrinter printer = new NetworkRDLCPrinter(job.Printer.IPAddress, int.Parse(job.Printer.Port), deviceInfo))
-                    {
-                        SuccessPrinted = await  printer.Print(report);
-                    }
+                    using var http = new HttpClient();
+                    imageBytes = await http.GetByteArrayAsync(job.PrintData.LogoUrl);
                 }
-             //   SuccessPrinted = true;
-              //  SavePdfFile(deviceInfo, report);
+
+                if (job.PrintData.IsSelfOrder == true)
+                    return false;
+
+                var deviceInfo = GetReportSize(job);
+                var report = GenerateReport(job);
+                using (var printer = new NetworkRDLCPrinter(job.Printer.IPAddress, int.Parse(job.Printer.Port), deviceInfo))
+                {
+                    var printed = await printer.Print(report);
+                    if (!printed)
+                        SchedulePrinterRetry(job, times, "Printer offline or returned false");
+                    return printed;
+                }
             }
             catch (Exception ex)
             {
-                await _UnPrintChannel.Writer.WriteAsync((job, times));
-                logs.Add(new LogEx("SendToPrinter", ex + "", DateTime.Now));
+                logs.Add(new LogEx("SendToPrinter", ex.Message, DateTime.Now));
+                SchedulePrinterRetry(job, times, ex.Message);
+                return false;
             }
-            //if (!SuccessPrinted)
-            //    return (false, false);
+        }
 
+        private static void SchedulePrinterRetry(PrintRecord job, int times, string reason)
+        {
+            if (!RetryPolicy.ShouldRetry(times))
+            {
+                logs.Add(new LogEx("SendToPrinter", $"Order #{job.PrintData.Id} failed after {RetryPolicy.MaxAttempts} attempts: {reason}", DateTime.Now));
+                FailedPrints.Add(new FailedPrint(job.PrintData.Id, $"Failed From Printer {job.Printer.IPAddress}: {reason}", DateTime.Now));
+                return;
+            }
 
-            return SuccessPrinted;   
-            // });
+            var nextAttempt = times + 1;
+            var delay = RetryPolicy.DelayForAttempt(times);
+            logs.Add(new LogEx("SendToPrinter", $"Order #{job.PrintData.Id} retry {nextAttempt} in {delay.TotalSeconds:0}s: {reason}", DateTime.Now));
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(delay);
+                await _UnPrintChannel.Writer.WriteAsync((job, nextAttempt));
+            });
         }
 
         private static void SavePdfFile(string deviceInfo, LocalReport report)

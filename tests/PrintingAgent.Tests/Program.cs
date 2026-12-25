@@ -42,6 +42,13 @@ internal static class Program
 
         await CheckPrintArityAsync();
         await CheckWorkersStartTogetherAsync();
+        Check(RetryPolicy.ShouldRetry(1) && RetryPolicy.ShouldRetry(4) && !RetryPolicy.ShouldRetry(5),
+            "printer retry is bounded at five attempts");
+        Check(RetryPolicy.DelayForAttempt(1) == TimeSpan.FromSeconds(5) &&
+              RetryPolicy.DelayForAttempt(2) == TimeSpan.FromSeconds(15) &&
+              RetryPolicy.DelayForAttempt(3) == TimeSpan.FromSeconds(30) &&
+              RetryPolicy.DelayForAttempt(4) == TimeSpan.FromSeconds(60),
+            "printer retry backoff increases and is capped");
 
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
