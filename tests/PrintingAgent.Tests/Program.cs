@@ -114,6 +114,7 @@ internal static class Program
             "partial multi-record progress survives restart and prevents reprinting completed record");
         Directory.Delete(progressDir, true);
         await CheckAttemptResetRecordKeyAndZeroPagesAsync();
+        await CheckPaperStartedAckAndTimeoutDisposeAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -250,7 +251,7 @@ internal static class Program
     private sealed class FakeApi : IDurablePrintApi
     {
         public DurablePrintJob NextJob; public int ClaimCalls; public int PrintedAckFailures;
-        public bool ConflictOnReceived; public Guid PoisonJobId; public bool ConflictOnPrinted; public System.Collections.Generic.List<string> Stages =
+        public bool ConflictOnReceived; public Guid PoisonJobId; public bool ConflictOnPrinted; public bool ConflictOnPaperStarted; public System.Collections.Generic.List<bool> PaperStartedValues = new System.Collections.Generic.List<bool>(); public System.Collections.Generic.List<string> Stages =
             new System.Collections.Generic.List<string>();
         public Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct)
         {
@@ -261,9 +262,11 @@ internal static class Program
         }
         public Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage, string error, CancellationToken ct, Guid? printAttemptId = null, bool paperStarted = false)
         {
-            Stages.Add(stage);
+            Stages.Add(stage); PaperStartedValues.Add(paperStarted);
             if (stage == "Received" && jobId == PoisonJobId)
                 throw new InvalidOperationException("poison job");
+            if (stage == "PaperStarted" && ConflictOnPaperStarted)
+                throw new DurablePrintApiException(HttpStatusCode.Conflict, "stale attempt");
             if (stage == "Printed" && ConflictOnPrinted)
                 throw new DurablePrintApiException(HttpStatusCode.Conflict, "stale lease");
             if (stage == "Received" && ConflictOnReceived)
@@ -341,8 +344,8 @@ internal static class Program
         var printedConflictQueue = new DurablePrintQueue(Path.Combine(dir, "printed409.json"));
         var printedConflictPrints = 0;
         var printedConflictCoordinator = new DurablePrintCoordinator(printedConflictQueue, printedConflictApi,
-            (job, context) => { context.MarkPaperStarted(); printedConflictPrints++;
-                return Task.FromResult(DurableExecutionResult.Printed(false)); });
+            async (job, context) => { await context.MarkPaperStarted(); printedConflictPrints++;
+                return DurableExecutionResult.Printed(false); });
         await printedConflictCoordinator.ReconcileAsync(CancellationToken.None);
         await printedConflictCoordinator.ReconcileAsync(CancellationToken.None);
         Check(printedConflictPrints == 1 &&
@@ -352,10 +355,10 @@ internal static class Program
         var partialApi = new FakeApi { NextJob = NewJob(4) };
         var partialQueue = new DurablePrintQueue(Path.Combine(dir, "q4.json"));
         var partialCoordinator = new DurablePrintCoordinator(partialQueue, partialApi,
-            (job, context) =>
+            async (job, context) =>
             {
-                context.MarkPaperStarted();
-                return Task.FromResult(DurableExecutionResult.Failed("socket failed after page one"));
+                await context.MarkPaperStarted();
+                return DurableExecutionResult.Failed("socket failed after page one");
             });
         await partialCoordinator.ReconcileAsync(CancellationToken.None);
         var partial = partialQueue.Snapshot().Single();
@@ -463,7 +466,7 @@ internal static class Program
             var outcome = await PrinterSocketWriter.WritePagesAsync(stream,
                 new[] { new byte[] { 1 }, new byte[] { 2 } },
                 TimeSpan.FromMilliseconds(100), CancellationToken.None,
-                () => marker = true,
+                () => { marker = true; return Task.CompletedTask; },
                 async (s, bytes, ct) =>
                 {
                     writes++;
@@ -480,7 +483,7 @@ internal static class Program
         var coordinator = new DurablePrintCoordinator(queue, api,
             async (job, context) =>
             {
-                context.MarkPaperStarted();
+                await context.MarkPaperStarted();
                 await Task.Delay(260, context.CancellationToken);
                 return DurableExecutionResult.Printed(false);
             }, null, null, TimeSpan.FromMilliseconds(50));
@@ -522,10 +525,76 @@ internal static class Program
         {
             var outcome = await PrinterSocketWriter.WritePagesAsync(stream,
                 new byte[0][], TimeSpan.FromSeconds(1), CancellationToken.None,
-                () => marker = true);
+                () => { marker = true; return Task.CompletedTask; });
             Check(outcome == NetworkPrintOutcome.FailedBeforePaper && !marker && stream.Length == 0,
                 "N14 zero-page report fails before paper without marker or cut bytes");
         }
+        Directory.Delete(dir, true);
+    }
+
+
+    private sealed class HungStream : MemoryStream
+    {
+        public bool Disposed;
+        protected override void Dispose(bool disposing) { Disposed = true; base.Dispose(disposing); }
+    }
+
+    private static async Task CheckPaperStartedAckAndTimeoutDisposeAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-n2-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var api = new FakeApi { NextJob = NewJob(401) };
+        var queue = new DurablePrintQueue(Path.Combine(dir, "q.json"));
+        var stagesAtFirstByte = "";
+        var coordinator = new DurablePrintCoordinator(queue, api, async (job, context) =>
+        {
+            await context.MarkPaperStarted();
+            stagesAtFirstByte = string.Join(",", api.Stages);
+            return DurableExecutionResult.Printed(false);
+        });
+        await coordinator.ReconcileAsync(CancellationToken.None);
+        Check(stagesAtFirstByte == "Received,Printing,PaperStarted" &&
+              api.PaperStartedValues[2],
+            "N2 PaperStarted ACK is sent inside marker before first byte");
+
+        var conflictApi = new FakeApi { NextJob = NewJob(402), ConflictOnPaperStarted = true };
+        var conflictQueue = new DurablePrintQueue(Path.Combine(dir, "q2.json"));
+        var bytesWritten = 0;
+        var conflictCoordinator = new DurablePrintCoordinator(conflictQueue, conflictApi,
+            async (job, context) =>
+            {
+                using (var stream = new MemoryStream())
+                {
+                    var outcome = await PrinterSocketWriter.WritePagesAsync(stream,
+                        new[] { new byte[] { 1 } }, TimeSpan.FromSeconds(1),
+                        context.CancellationToken, context.MarkPaperStarted,
+                        (s2, bytes, ct) => { bytesWritten += bytes.Length; return Task.CompletedTask; });
+                    return outcome == NetworkPrintOutcome.Printed
+                        ? DurableExecutionResult.Printed(false)
+                        : DurableExecutionResult.Ambiguous("marker ACK failed");
+                }
+            });
+        await conflictCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(bytesWritten == 0 &&
+              conflictQueue.Snapshot().Single().State == LocalPrintStates.Superseded,
+            "N2 PaperStarted ACK 409 prevents any printer byte");
+
+        var hung = new HungStream();
+        var marker = false;
+        var outcome2 = await PrinterSocketWriter.WritePagesAsync(hung,
+            new[] { new byte[] { 1 } }, TimeSpan.FromMilliseconds(100),
+            CancellationToken.None,
+            () => { marker = true; return Task.CompletedTask; },
+            async (stream, bytes, ct) => await Task.Delay(Timeout.Infinite));
+        Check(marker && hung.Disposed && outcome2 == NetworkPrintOutcome.AmbiguousAfterPaper,
+            "#3 timeout closes stream even when write ignores cancellation token");
+
+        var markerStream = new MemoryStream();
+        var markerOutcome = await PrinterSocketWriter.WritePagesAsync(markerStream,
+            new[] { new byte[] { 1 } }, TimeSpan.FromSeconds(1), CancellationToken.None,
+            () => { throw new InvalidOperationException("marker flush failed"); });
+        Check(markerOutcome == NetworkPrintOutcome.AmbiguousAfterPaper && markerStream.Length == 0,
+            "marker failure writes no byte and is not retryable Failed");
         Directory.Delete(dir, true);
     }
 
