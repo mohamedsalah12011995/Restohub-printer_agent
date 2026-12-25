@@ -20,9 +20,14 @@ old agent will not print (by design, that is the cutover).
 `RequirePaperStartedAck=true` is the default and requires the backend to
 implement the `PaperStarted` ACK stage plus mandatory `printAttemptId`.
 Setting it to `false` is a temporary compatibility mode for a backend that
-has durable claim/ACK but not `PaperStarted`: the local marker still
-precedes bytes, but the server receives no mid-print fencing signal, so the
-duplicate-print window is wider. The agent logs a warning at startup.
+has durable claim/ACK but not `PaperStarted` and possibly no
+`printAttemptId` (`null` claims are accepted only in this mode): the local
+marker still precedes bytes, but the server receives no mid-print fencing
+signal and N1 attempt reset is unavailable, so the duplicate-print window
+is wider. An Ambiguous null-attempt job is never auto-reprinted and cannot
+use retry-no-paper; resolve it only by Return-to-server (then a fresh claim
+may print) or Mark-printed. Rejected claims are logged with a reason and
+counter and shown in status/tray. The agent logs a warning at startup.
 
 ## Durable flow
 

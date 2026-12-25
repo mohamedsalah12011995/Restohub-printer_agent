@@ -227,15 +227,24 @@ namespace PrintingAgent
                 await PairDeviceAsync();
             _durableQueue = new DurablePrintQueue(DurablePrintQueue.DefaultPath(),
                 DeviceCredentialStore.ProtectText, DeviceCredentialStore.UnprotectText,
-                (source, message) => { logs.Add(new LogEx(source, message, DateTime.Now)); AgentLog.Write(source, message); });
+                (source, message) => { logs.Add(new LogEx(source, message, DateTime.Now)); AgentLog.Write(source, message); },
+                allowMissingPrintAttemptId: !Setting.RequirePaperStartedAck);
             _durableCoordinator = new DurablePrintCoordinator(_durableQueue, _durableClient,
                 ExecuteDurableJobAsync, SendDurableWhatsAppAsync,
                 (source, message) => logs.Add(new LogEx(source, message, DateTime.Now)),
                 serverClock: _serverClock,
-                requirePaperStartedAck: Setting.RequirePaperStartedAck);
+                requirePaperStartedAck: Setting.RequirePaperStartedAck,
+                claimRejected: reason => this.Invoke(() =>
+                {
+                    var message = "Claimed print job rejected locally (" + reason +
+                        "); rejectedClaims=" + _durableCoordinator.RejectedClaimCount;
+                    ChangeLabelInfo(statusLb, message);
+                    if (_trayIcon != null)
+                        _trayIcon.Text = "RestoHub Printing Agent - claim rejected";
+                }));
             if (!Setting.RequirePaperStartedAck)
             {
-                var warning = "RequirePaperStartedAck=false: durable printing will not send PaperStarted ACK; server has no mid-print fencing signal. Use only until backend supports PaperStarted.";
+                var warning = "RequirePaperStartedAck=false: compatibility mode allows printAttemptId=null and will not send PaperStarted ACK; server has no mid-print fencing signal, N1 attempt reset is unavailable, and Ambiguous null-attempt jobs resolve only by Return-to-server or Mark-printed. Use only until backend supports PaperStarted/printAttemptId.";
                 logs.Add(new LogEx("DurablePrint", warning, DateTime.Now));
                 AgentLog.Write("DurablePrint", warning);
             }
