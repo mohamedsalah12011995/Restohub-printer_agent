@@ -29,7 +29,7 @@ namespace PrintingAgent
             _list.Columns.Add("Order", 70);
             _list.Columns.Add("State", 150);
             _list.Columns.Add("Printer", 80);
-            _list.Columns.Add("Paper started", 110);
+            _list.Columns.Add("Paper bytes", 110);
             _list.Columns.Add("Attempt", 230);
             _list.Columns.Add("Error / resolution", 300);
 
@@ -76,7 +76,7 @@ namespace PrintingAgent
                 item.SubItems.Add(job.Job.OrderId.ToString());
                 item.SubItems.Add(job.State);
                 item.SubItems.Add(job.Job.PrinterId?.ToString() ?? "-");
-                item.SubItems.Add(job.PaperStarted ? "YES" : "no");
+                item.SubItems.Add(job.PaperBytesWritten ? "YES" : job.PaperMarkerWritten ? "marker only" : "no");
                 item.SubItems.Add(job.Job.PrintAttemptId?.ToString() ?? "-");
                 item.SubItems.Add(job.OperatorResolution ?? job.LastError ?? string.Empty);
                 item.Tag = job.Job.Id;
@@ -118,8 +118,8 @@ namespace PrintingAgent
             var jobId = SelectedJobId();
             if (jobId == null || !RequireNote()) return;
             var job = _queue.Snapshot().FirstOrDefault(j => j.Job.Id == jobId.Value);
-            if (job == null || job.State != "Ambiguous" || job.PaperStarted)
-            { MessageBox.Show(this, "Retry is only for Ambiguous jobs with Paper started = no."); return; }
+            if (job == null || job.State != "Ambiguous" || job.PaperBytesWritten)
+            { MessageBox.Show(this, "Retry is only for Ambiguous jobs with Paper bytes = no/marker only."); return; }
             if (MessageBox.Show(this,
                     "Confirm NO paper was printed for this job and retry the same attempt?",
                     "Operator decision", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;

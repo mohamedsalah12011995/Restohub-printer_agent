@@ -87,43 +87,56 @@ namespace PrintingAgent
         public async Task<bool> ResolveAmbiguousAsPrintedAsync(Guid jobId,
             string operatorName, string note, CancellationToken ct)
         {
-            var local = _queue.Snapshot().FirstOrDefault(j => j.Job.Id == jobId);
+            if (!_queue.TryBeginOperatorResolution(jobId)) return false;
+            try
+            {
+            var local = _queue.Get(jobId);
             if (local == null || local.State != LocalPrintStates.Ambiguous) return false;
             await _api.AckAsync(jobId, _queue.LeaseToken(local), "Printed",
                 "Operator confirmed printed: " + note, ct, local.Job.PrintAttemptId, true)
                 .ConfigureAwait(false);
-            _queue.RecordOperatorResolution(jobId,
+            if (!_queue.RecordOperatorResolution(jobId,
                 "MarkedPrintedBy:" + operatorName, note,
-                LocalPrintStates.PrintedAcked, DateTime.UtcNow, _sendWhatsApp != null);
+                LocalPrintStates.PrintedAcked, DateTime.UtcNow, _sendWhatsApp != null))
+                return false;
             local.State = LocalPrintStates.PrintedAcked;
             local.WhatsAppPending = _sendWhatsApp != null;
             await FinishWhatsAppAsync(local, ct).ConfigureAwait(false);
             return true;
+            }
+            finally { _queue.EndOperatorResolution(jobId); }
         }
 
         public async Task<bool> ReturnAmbiguousToServerAsync(Guid jobId,
             string operatorName, string note, CancellationToken ct)
         {
-            var local = _queue.Snapshot().FirstOrDefault(j => j.Job.Id == jobId);
+            if (!_queue.TryBeginOperatorResolution(jobId)) return false;
+            try
+            {
+            var local = _queue.Get(jobId);
             if (local == null || local.State != LocalPrintStates.Ambiguous) return false;
             // Server contract: Returned is an explicit operator decision that
             // paper did not exit / may be reissued as a new print attempt.
             await _api.AckAsync(jobId, _queue.LeaseToken(local), "Returned",
                 "Operator returned ambiguous job: " + note, ct, local.Job.PrintAttemptId, true)
                 .ConfigureAwait(false);
-            _queue.RecordOperatorResolution(jobId,
+            return _queue.RecordOperatorResolution(jobId,
                 "ReturnedToServerBy:" + operatorName, note,
                 LocalPrintStates.Superseded, DateTime.UtcNow, false);
-            return true;
+            }
+            finally { _queue.EndOperatorResolution(jobId); }
         }
 
 
         public async Task<bool> RetryAmbiguousNoPaperAsync(Guid jobId,
             string operatorName, string note, CancellationToken ct)
         {
-            var local = _queue.Snapshot().FirstOrDefault(j => j.Job.Id == jobId);
+            if (!_queue.TryBeginOperatorResolution(jobId)) return false;
+            try
+            {
+            var local = _queue.Get(jobId);
             if (local == null || local.State != LocalPrintStates.Ambiguous ||
-                local.PaperStarted) return false;
+                local.PaperBytesWritten) return false;
             // Operator asserts no paper exited and the durable marker agrees.
             // Renew fencing first; only then make the same attempt due again.
             // This does not depend on server Returned being implemented.
@@ -134,12 +147,15 @@ namespace PrintingAgent
                 if (renewed != null) _queue.UpdateLease(renewed);
             }
             catch (DurablePrintApiException ex) when (ex.IsConflict) { return false; }
-            _queue.RecordOperatorResolution(jobId,
+            if (!_queue.RecordOperatorResolution(jobId,
                 "RetryNoPaperBy:" + operatorName, note,
-                LocalPrintStates.Claimed, DateTime.UtcNow, false);
+                LocalPrintStates.Claimed, DateTime.UtcNow, false))
+                return false;
             _log("DurablePrint", "Operator retry for Ambiguous no-paper job " + jobId);
             await ReconcileAsync(ct).ConfigureAwait(false);
             return true;
+            }
+            finally { _queue.EndOperatorResolution(jobId); }
         }
 
         private async Task ProcessSafelyAsync(LocalPrintJob local, CancellationToken ct)
@@ -152,14 +168,15 @@ namespace PrintingAgent
                 // One poison job must not stop the branch. Paper-started jobs
                 // are held Ambiguous; pre-paper jobs retry after a delay.
                 _log("DurablePrint", "Job " + local.Job.Id + " isolated: " + ex.Message);
-                var current = _queue.Snapshot().FirstOrDefault(j => j.Job.Id == local.Job.Id);
+                var current = _queue.Get(local.Job.Id);
                 if (current != null && current.State != LocalPrintStates.Ambiguous &&
+                    current.State != LocalPrintStates.Superseded &&
                     current.State != LocalPrintStates.PrintedPendingAck &&
                     current.State != LocalPrintStates.PrintedAcked)
                     _queue.Transition(local.Job.Id,
-                        current.PaperStarted ? LocalPrintStates.Ambiguous : LocalPrintStates.Claimed,
+                        current.PaperBytesWritten ? LocalPrintStates.Ambiguous : LocalPrintStates.Claimed,
                         DateTime.UtcNow, ex.Message,
-                        current.PaperStarted ? (DateTime?)null : DateTime.UtcNow.AddSeconds(30));
+                        current.PaperBytesWritten ? (DateTime?)null : DateTime.UtcNow.AddSeconds(30));
             }
         }
 
@@ -188,7 +205,7 @@ namespace PrintingAgent
             var lease = _queue.LeaseToken(local);
             try
             {
-                await _api.AckAsync(local.Job.Id, lease, "Received", null, ct, local.Job.PrintAttemptId, local.PaperStarted).ConfigureAwait(false);
+                await _api.AckAsync(local.Job.Id, lease, "Received", null, ct, local.Job.PrintAttemptId, local.PaperBytesWritten).ConfigureAwait(false);
             }
             catch (DurablePrintApiException ex) when (ex.IsConflict)
             {
@@ -207,7 +224,7 @@ namespace PrintingAgent
 
             DurableExecutionResult result;
             _queue.Transition(local.Job.Id, LocalPrintStates.Printing, DateTime.UtcNow);
-            try { await _api.AckAsync(local.Job.Id, lease, "Printing", null, ct, local.Job.PrintAttemptId, local.PaperStarted).ConfigureAwait(false); }
+            try { await _api.AckAsync(local.Job.Id, lease, "Printing", null, ct, local.Job.PrintAttemptId, local.PaperBytesWritten).ConfigureAwait(false); }
             catch (DurablePrintApiException ex) when (ex.IsConflict)
             {
                 _queue.Transition(local.Job.Id, LocalPrintStates.Superseded, DateTime.UtcNow,
@@ -238,11 +255,15 @@ namespace PrintingAgent
                     // cannot be proved, throwing here prevents any byte.
                     _queue.MarkPaperStarted(local.Job.Id, DateTime.UtcNow);
                     local.PaperStarted = true;
+                    local.PaperMarkerWritten = true;
                     local.PaperStartedAtUtc = DateTime.UtcNow;
                     try
                     {
                         await _api.AckAsync(local.Job.Id, lease, "PaperStarted", null,
                             executeCts.Token, local.Job.PrintAttemptId, true).ConfigureAwait(false);
+                        _queue.MarkPaperWriteStarting(local.Job.Id, DateTime.UtcNow, true);
+                        local.PaperStartedAckAccepted = true;
+                        local.PaperBytesWritten = true;
                     }
                     catch (DurablePrintApiException ex) when (ex.IsConflict)
                     {
@@ -266,7 +287,7 @@ namespace PrintingAgent
             try { result = await _execute(local, context).ConfigureAwait(false); }
             catch (Exception ex)
             {
-                result = local.PaperStarted
+                result = local.PaperBytesWritten
                     ? DurableExecutionResult.Ambiguous(ex.Message)
                     : DurableExecutionResult.Failed(ex.Message);
             }
@@ -278,12 +299,19 @@ namespace PrintingAgent
 
             }
             if (context?.PaperStartedAckConflict == true) return;
-            if (context?.PaperStartedAckException is DurablePrintApiException paperEx &&
-                paperEx.IsUnauthorized) throw paperEx;
+            if (context?.PaperStartedAckException != null && !local.PaperBytesWritten)
+            {
+                // Marker-only: ACK failure wrote zero bytes and the job is
+                // already Ambiguous (or Superseded on 409), so the audited
+                // no-paper retry remains available after transient HTTP.
+                if (context.PaperStartedAckException is DurablePrintApiException paperEx &&
+                    paperEx.IsUnauthorized) throw paperEx;
+                return;
+            }
             if (renewalConflict[0] && result.Outcome == DurablePrintOutcome.Printed)
                 result = DurableExecutionResult.Ambiguous(
                     "Lease renewal conflict during printing; operator reconciliation required.");
-            if (result.Outcome == DurablePrintOutcome.Ambiguous || local.PaperStarted &&
+            if (result.Outcome == DurablePrintOutcome.Ambiguous || local.PaperBytesWritten &&
                 result.Outcome == DurablePrintOutcome.Failed)
             {
                 // Failed is reserved for "no byte was written". Once paper
@@ -357,7 +385,7 @@ namespace PrintingAgent
                 {
                     renewalConflict[0] = true;
                     _log("DurablePrint", "Lease renewal conflict for job " + local.Job.Id);
-                    if (!local.PaperStarted) executeCts.Cancel();
+                    if (!local.PaperBytesWritten) executeCts.Cancel();
                     return;
                 }
                 catch (OperationCanceledException) { return; }

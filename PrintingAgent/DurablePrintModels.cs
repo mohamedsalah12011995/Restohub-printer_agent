@@ -83,7 +83,12 @@ namespace PrintingAgent
         public string LastError { get; set; }
         public bool WhatsAppPending { get; set; }
         public bool WhatsAppSent { get; set; }
+        // PaperStarted is the legacy crash marker. It is written before the
+        // PaperStarted ACK, so by itself it does NOT prove a byte was sent.
         public bool PaperStarted { get; set; }
+        public bool PaperMarkerWritten { get; set; }
+        public bool PaperStartedAckAccepted { get; set; }
+        public bool PaperBytesWritten { get; set; }
         public DateTime? PaperStartedAtUtc { get; set; }
         public string OperatorResolution { get; set; }
         public string OperatorNote { get; set; }

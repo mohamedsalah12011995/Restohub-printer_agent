@@ -118,6 +118,7 @@ internal static class Program
         await CheckAmbiguousSignalAndRetryNoPaperAsync();
         await CheckConcurrencyAuthClockPollPriorityRenewalAsync();
         await CheckTcpTransportMarkerBeforeBytesAsync();
+        await CheckOperatorGateAndMarkerOnlyAckFailureAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -255,7 +256,7 @@ internal static class Program
     private sealed class FakeApi : IDurablePrintApi
     {
         public DurablePrintJob NextJob; public int ClaimCalls; public int PrintedAckFailures;
-        public bool ConflictOnReceived; public Guid PoisonJobId; public bool ConflictOnPrinted; public bool ConflictOnPaperStarted; public System.Collections.Generic.List<bool> PaperStartedValues = new System.Collections.Generic.List<bool>(); public System.Collections.Generic.List<string> Stages =
+        public bool ConflictOnReceived; public Guid PoisonJobId; public bool ConflictOnPrinted; public bool ConflictOnPaperStarted; public HttpStatusCode? PaperStartedFailure; public int PaperStartedFailures; public int RenewDelayMs; public System.Collections.Generic.List<bool> PaperStartedValues = new System.Collections.Generic.List<bool>(); public System.Collections.Generic.List<string> Stages =
             new System.Collections.Generic.List<string>();
         public Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct)
         {
@@ -271,6 +272,8 @@ internal static class Program
                 throw new InvalidOperationException("poison job");
             if (stage == "PaperStarted" && ConflictOnPaperStarted)
                 throw new DurablePrintApiException(HttpStatusCode.Conflict, "stale attempt");
+            if (stage == "PaperStarted" && PaperStartedFailure.HasValue && PaperStartedFailures > 0)
+            { PaperStartedFailures--; throw new DurablePrintApiException(PaperStartedFailure.Value, "paper ack failed"); }
             if (stage == "Printed" && ConflictOnPrinted)
                 throw new DurablePrintApiException(HttpStatusCode.Conflict, "stale lease");
             if (stage == "Received" && ConflictOnReceived)
@@ -282,14 +285,15 @@ internal static class Program
         public int RenewCalls; public bool ConflictOnRenew;
         public Task<PrintHeartbeatResponse> HeartbeatAsync(object statuses, CancellationToken ct) =>
             Task.FromResult(new PrintHeartbeatResponse());
-        public Task<DurablePrintJob> RenewLeaseAsync(Guid jobId, string leaseToken,
+        public async Task<DurablePrintJob> RenewLeaseAsync(Guid jobId, string leaseToken,
             Guid? printAttemptId, CancellationToken ct)
         {
             RenewCalls++;
+            if (RenewDelayMs > 0) await Task.Delay(RenewDelayMs, ct);
             if (ConflictOnRenew)
                 throw new DurablePrintApiException(HttpStatusCode.Conflict, "lease lost");
-            return Task.FromResult(new DurablePrintJob { Id = jobId, LeaseToken = leaseToken,
-                LeaseExpiresAtUtc = DateTime.UtcNow.AddMinutes(5), PrintAttemptId = printAttemptId });
+            return new DurablePrintJob { Id = jobId, LeaseToken = leaseToken,
+                LeaseExpiresAtUtc = DateTime.UtcNow.AddMinutes(5), PrintAttemptId = printAttemptId };
         }
     }
 
@@ -638,10 +642,11 @@ internal static class Program
         var paperJob = NewJob(404); paperJob.PrintAttemptId = Guid.NewGuid();
         recovered.UpsertClaimed(paperJob, DateTime.UtcNow);
         recovered.MarkPaperStarted(paperJob.Id, DateTime.UtcNow);
+        recovered.MarkPaperWriteStarting(paperJob.Id, DateTime.UtcNow, true);
         recovered.Transition(paperJob.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow);
         Check(!await coordinator.RetryAmbiguousNoPaperAsync(paperJob.Id, "operator",
                   "unsafe", CancellationToken.None) && prints == 1,
-            "N7 retry is refused after paper started");
+            "N7 retry is refused after paper bytes written");
         Directory.Delete(dir, true);
     }
 
@@ -777,6 +782,72 @@ internal static class Program
                   received.SequenceEqual(new byte[] { 10, 20, 0x0A, 0x0A, 30, 0x1D, 0x56, 0x00 }),
                 "real TCP transport invokes marker before first wire byte and sends exact pages+cut");
         }
+        Directory.Delete(dir, true);
+    }
+
+
+    private static async Task CheckOperatorGateAndMarkerOnlyAckFailureAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-32-31-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        // 3.2: two concurrent retry clicks; only one may renew/print.
+        var queue = new DurablePrintQueue(Path.Combine(dir, "gate.json"));
+        var job = NewJob(500); job.PrintAttemptId = Guid.NewGuid();
+        queue.UpsertClaimed(job, DateTime.UtcNow);
+        queue.Transition(job.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow);
+        var api = new FakeApi { RenewDelayMs = 150 };
+        var prints = 0; var whatsApps = 0;
+        var coordinator = new DurablePrintCoordinator(queue, api,
+            async (j, context) => { await context.MarkPaperStarted(); prints++;
+                await Task.Delay(80); return DurableExecutionResult.Printed(true); },
+            async (j, ct) => { whatsApps++; await Task.Delay(80); return true; });
+        var results = await Task.WhenAll(
+            coordinator.RetryAmbiguousNoPaperAsync(job.Id, "op-a", "no paper", CancellationToken.None),
+            coordinator.RetryAmbiguousNoPaperAsync(job.Id, "op-b", "no paper", CancellationToken.None));
+        Check(results.Count(r => r) == 1 && prints == 1 && whatsApps == 1 &&
+              queue.Snapshot().Count == 0,
+            "3.2 concurrent RetryAmbiguousNoPaper calls print and WhatsApp once");
+        Check(!queue.RecordOperatorResolution(job.Id, "late", "late",
+                  LocalPrintStates.Claimed, DateTime.UtcNow),
+            "3.2 operator resolution transition is conditional on Ambiguous");
+
+        // 3.1/3.3: transient PaperStarted ACK failures are marker-only,
+        // remain retryable, and Superseded does not become Ambiguous.
+        foreach (var status in new[] { HttpStatusCode.Unauthorized,
+                     HttpStatusCode.InternalServerError, HttpStatusCode.GatewayTimeout })
+        {
+            var ackQueue = new DurablePrintQueue(Path.Combine(dir, status + ".json"));
+            var ackJob = NewJob(501 + (int)status); ackJob.PrintAttemptId = Guid.NewGuid();
+            var ackApi = new FakeApi { NextJob = ackJob, PaperStartedFailure = status,
+                PaperStartedFailures = 1 };
+            var ackPrints = 0;
+            var ackCoordinator = new DurablePrintCoordinator(ackQueue, ackApi,
+                async (j, context) => { await context.MarkPaperStarted(); ackPrints++;
+                    return DurableExecutionResult.Printed(false); });
+            var unauthorized = false;
+            try { await ackCoordinator.ReconcileAsync(CancellationToken.None); }
+            catch (DurablePrintApiException ex) { unauthorized = ex.IsUnauthorized; }
+            var held = ackQueue.Snapshot().Single();
+            Check(ackPrints == 0 && held.State == LocalPrintStates.Ambiguous &&
+                  held.PaperMarkerWritten && !held.PaperBytesWritten &&
+                  !held.PaperStartedAckAccepted &&
+                  unauthorized == (status == HttpStatusCode.Unauthorized),
+                "3.1 PaperStarted ACK " + (int)status + " is marker-only with zero bytes");
+            Check(await ackCoordinator.RetryAmbiguousNoPaperAsync(ackJob.Id, "operator",
+                      "checked: no paper", CancellationToken.None) && ackPrints == 1 &&
+                  ackQueue.Snapshot().Count == 0,
+                "3.1 marker-only Ambiguous retry works after PaperStarted ACK " + (int)status);
+        }
+        var supersededPath = Path.Combine(dir, "superseded.json");
+        var supersededQueue = new DurablePrintQueue(supersededPath);
+        var supersededJob = NewJob(502); supersededJob.PrintAttemptId = Guid.NewGuid();
+        supersededQueue.UpsertClaimed(supersededJob, DateTime.UtcNow);
+        supersededQueue.MarkPaperStarted(supersededJob.Id, DateTime.UtcNow);
+        supersededQueue.Transition(supersededJob.Id, LocalPrintStates.Superseded, DateTime.UtcNow);
+        var supersededRecovered = new DurablePrintQueue(supersededPath);
+        Check(supersededRecovered.Snapshot().Single().State == LocalPrintStates.Superseded &&
+              !supersededRecovered.Snapshot().Single().PaperBytesWritten,
+            "3.3 Superseded marker-only job stays Superseded after restart");
         Directory.Delete(dir, true);
     }
 
