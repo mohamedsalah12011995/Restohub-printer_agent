@@ -125,6 +125,7 @@ internal static class Program
         await CheckWhatsAppIdempotencyAndConnectTimeoutAsync();
         await CheckThreadSafeStoresAndLoopSupervisorAsync();
         await CheckPaperStartedHttpBeforeWireAndRecordCallSiteAsync();
+        await CheckLoopTimeoutLifecycleDurableLogAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -1137,6 +1138,78 @@ internal static class Program
             ex => logged = ex);
         Check(!safe && logged != null,
             "N10 async-void UI chain failures are logged, not unhandled crashes");
+    }
+
+
+    private static async Task CheckLoopTimeoutLifecycleDurableLogAsync()
+    {
+        // D2: HttpClient timeout (TaskCanceledException) with a live stop
+        // token is transient; the next heartbeat succeeds.
+        var heartbeatCalls = 0; var heartbeatLogs = new System.Collections.Generic.List<string>();
+        using (var cts = new CancellationTokenSource())
+        {
+            var firstDelay = await DurableHeartbeatRunner.RunOnceAsync(
+                () => { heartbeatCalls++; throw new TaskCanceledException("HttpClient timeout"); },
+                () => Task.FromResult(TimeSpan.FromSeconds(42)),
+                ex => heartbeatLogs.Add(ex.Message), TimeSpan.FromSeconds(15), cts.Token);
+            var secondDelay = await DurableHeartbeatRunner.RunOnceAsync(
+                () => { heartbeatCalls++; return Task.CompletedTask; },
+                () => Task.FromResult(TimeSpan.FromSeconds(42)),
+                ex => heartbeatLogs.Add(ex.Message), TimeSpan.FromSeconds(15), cts.Token);
+            var pollTimeoutDelay = await DurablePollRunner.RunOnceAsync(
+                () => { throw new TaskCanceledException("HttpClient timeout"); },
+                () => Task.FromResult(TimeSpan.FromSeconds(42)),
+                ex => heartbeatLogs.Add(ex.Message), null,
+                TimeSpan.FromSeconds(15), cts.Token);
+            cts.Cancel();
+            var stopThrew = false;
+            try
+            {
+                await DurableHeartbeatRunner.RunOnceAsync(
+                    () => { throw new TaskCanceledException("stop"); },
+                    () => Task.FromResult(TimeSpan.FromSeconds(42)), null,
+                    TimeSpan.FromSeconds(15), cts.Token);
+            }
+            catch (OperationCanceledException) { stopThrew = true; }
+            Check(heartbeatCalls == 2 && firstDelay == TimeSpan.FromSeconds(15) &&
+                  secondDelay == TimeSpan.FromSeconds(15) &&
+                  pollTimeoutDelay == TimeSpan.FromSeconds(15) && stopThrew &&
+                  heartbeatLogs.Any(x => x.Contains("Heartbeat timed out")),
+                "D2 heartbeat/poll HTTP timeout continues loop; only stop token ends it");
+        }
+
+        // D3: Start during Stop waits for exit, then enters; duplicate
+        // Start while running remains ignored.
+        var lifecycle = new AgentLifecycleGate();
+        Check(lifecycle.TryEnter() && !lifecycle.TryEnter(),
+            "D3 duplicate Start while running is ignored");
+        var stopTask = lifecycle.BeginStop();
+        var startDuringStop = Task.Run(async () =>
+        {
+            await lifecycle.WaitForExitAsync();
+            return lifecycle.TryEnter();
+        });
+        await Task.Delay(50);
+        Check(lifecycle.IsStopRequested && !stopTask.IsCompleted &&
+              !startDuringStop.IsCompleted,
+            "D3 Stop waits for loops and Start during Stop is not dropped");
+        lifecycle.Exit();
+        await stopTask;
+        Check(await startDuringStop && lifecycle.IsRunning &&
+              !lifecycle.IsStopRequested,
+            "D3 Start after Stop exit enters a fresh lifecycle");
+        lifecycle.Exit();
+
+        // D5: coordinator sink writes ring and durable AgentLog delegate.
+        var ring = new System.Collections.Generic.List<string>();
+        var durable = new System.Collections.Generic.List<string>();
+        var sink = CompositeLogSink.Create(
+            (source, message) => ring.Add(source + ":" + message),
+            (source, message) => durable.Add(source + ":" + message));
+        sink("DurablePrint", "Ambiguous after paper started");
+        sink("DurablePrint", "Operator retry");
+        Check(ring.SequenceEqual(durable) && durable.Count == 2,
+            "D5 coordinator log reaches durable AgentLog, not ring only");
     }
 
 
