@@ -452,6 +452,8 @@ namespace PrintingAgent
         {
             if (local.WhatsAppPending && _sendWhatsApp != null)
             {
+                local.WhatsAppIdempotencyKey =
+                    _queue.EnsureWhatsAppIdempotencyKey(local.Job.Id, DateTime.UtcNow);
                 var sent = false;
                 try { sent = await _sendWhatsApp(local, ct).ConfigureAwait(false); }
                 catch (Exception ex) { _log("DurablePrint", "WhatsApp failed: " + ex.Message); }

@@ -62,6 +62,8 @@ namespace PrintingAgent
                     errors.Add("DurablePollSeconds must be between 5 and 120.");
                 if (setting.PrinterWriteTimeoutSeconds < 1 || setting.PrinterWriteTimeoutSeconds > 120)
                     errors.Add("PrinterWriteTimeoutSeconds must be between 1 and 120.");
+                if (setting.PrinterConnectTimeoutSeconds < 1 || setting.PrinterConnectTimeoutSeconds > 30)
+                    errors.Add("PrinterConnectTimeoutSeconds must be between 1 and 30.");
             }
             return errors;
         }

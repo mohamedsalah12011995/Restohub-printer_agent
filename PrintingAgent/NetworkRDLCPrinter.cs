@@ -40,7 +40,8 @@ namespace PrintingAgent
             await PrintAsync(report, CancellationToken.None, null) == NetworkPrintOutcome.Printed;
 
         public async Task<NetworkPrintOutcome> PrintAsync(LocalReport report,
-            CancellationToken ct, Func<Task> beforeFirstWrite, TimeSpan? writeTimeout = null)
+            CancellationToken ct, Func<Task> beforeFirstWrite, TimeSpan? writeTimeout = null,
+            TimeSpan? connectTimeout = null)
         {
             m_report = report;
             RenderReportToImages();
@@ -50,7 +51,8 @@ namespace PrintingAgent
             for (int i = 0; i < m_streams.Count; i++)
                 pages.Add(ConvertEmfToPrintData(m_streams[i]));
             return await TcpPrinterTransport.SendAsync(m_printerIP, m_printerPort, pages,
-                writeTimeout ?? TimeSpan.FromSeconds(15), ct, beforeFirstWrite);
+                writeTimeout ?? TimeSpan.FromSeconds(15), ct, beforeFirstWrite,
+                connectTimeout ?? TimeSpan.FromSeconds(3));
         }
 
         private void RenderReportToImages()

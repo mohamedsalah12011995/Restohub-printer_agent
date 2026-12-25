@@ -32,7 +32,7 @@ namespace PrintingAgent
             return await response.Content.ReadAsStringAsync();
         }
 
-        public static async Task<string> Post(string url, object body, string token = null)
+        public static async Task<string> Post(string url, object body, string token = null, string idempotencyKey = null)
         {
             using var request = new HttpRequestMessage(HttpMethod.Post, url);
 
@@ -56,6 +56,8 @@ namespace PrintingAgent
                 request.Headers.Authorization =
                     new AuthenticationHeaderValue("Bearer", token);
             }
+            if (!string.IsNullOrWhiteSpace(idempotencyKey))
+                request.Headers.TryAddWithoutValidation("Idempotency-Key", idempotencyKey);
 
             using var response = await client.SendAsync(request);
 

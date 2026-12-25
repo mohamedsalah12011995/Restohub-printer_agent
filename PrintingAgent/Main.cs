@@ -452,7 +452,7 @@ namespace PrintingAgent
             var report = GenerateReport(record, logo);
             var pdf = report.Render("PDF", GetReportSize(record));
             var sent = await SendWhatsAppMessage(pdf, new[] { record.PrintData.CustomerPhone },
-                "Order_" + record.PrintData.SerialNo);
+                "Order_" + record.PrintData.SerialNo, local.WhatsAppIdempotencyKey);
             await MarkAsSended(record.PrintData.Id, sent, record.PrintData.CustomerPhone);
             return sent;
         }
@@ -634,7 +634,9 @@ namespace PrintingAgent
                         context?.CancellationToken ?? CancellationToken.None,
                         context?.MarkPaperStarted,
                         TimeSpan.FromSeconds(Math.Max(1, Math.Min(120,
-                            Setting.PrinterWriteTimeoutSeconds <= 0 ? 15 : Setting.PrinterWriteTimeoutSeconds))));
+                            Setting.PrinterWriteTimeoutSeconds <= 0 ? 15 : Setting.PrinterWriteTimeoutSeconds))),
+                        TimeSpan.FromSeconds(Math.Max(1, Math.Min(30,
+                            Setting.PrinterConnectTimeoutSeconds <= 0 ? 3 : Setting.PrinterConnectTimeoutSeconds))));
                     if (outcome == NetworkPrintOutcome.FailedBeforePaper && scheduleRetry)
                         SchedulePrinterRetry(job, times, "Printer offline before paper started");
                     if (outcome == NetworkPrintOutcome.AmbiguousAfterPaper)
@@ -785,7 +787,7 @@ namespace PrintingAgent
                 await Connection.DisposeAsync();
         }
 
-        public static async Task<bool> SendWhatsAppMessage(byte[] pdf, string[] numbers,string orderNo)
+        public static async Task<bool> SendWhatsAppMessage(byte[] pdf, string[] numbers,string orderNo, string idempotencyKey = null)
         {
             try
             {
@@ -805,8 +807,10 @@ namespace PrintingAgent
                     form.Add(new StringContent(number), "Numbers");
 
                 form.Add(new StringContent(orderNo), "Message");
+                if (!string.IsNullOrWhiteSpace(idempotencyKey))
+                    form.Add(new StringContent(idempotencyKey), "IdempotencyKey");
 
-                var responseJson = await HttpHelper.Post($"{Setting.ServerURL}{Setting.WhatsAppSendDocumentAPI}", form, auth.Token);
+                var responseJson = await HttpHelper.Post($"{Setting.ServerURL}{Setting.WhatsAppSendDocumentAPI}", form, auth.Token, idempotencyKey);
 
                 return JsonConvert.DeserializeObject<bool>(responseJson);
             }

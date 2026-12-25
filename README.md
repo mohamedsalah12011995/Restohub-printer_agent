@@ -35,7 +35,11 @@ duplicate-print window is wider. The agent logs a warning at startup.
    printing. Lease tokens are DPAPI-protected at rest.
 4. ACK `Received` → `Printing` → `Spooled` → `Printed`. `Failed` means
    **no byte was written** and is the only automatic-retry outcome.
-   WhatsApp is sent only after `Printed` ACK.
+   WhatsApp is sent only after `Printed` ACK, with a stable
+   `Idempotency-Key` header/form field persisted before sending. The
+   backend/WhatsApp endpoint must deduplicate that key; if it ignores it,
+   a crash after provider acceptance but before local MarkSent can still
+   duplicate the message.
 5. Before the first socket byte, the agent persists a `paperStarted`
    marker. Partial-page/socket failure after that marker, or a restart
    during printing, becomes `Ambiguous`: no Failed ACK, no automatic
@@ -46,7 +50,8 @@ duplicate-print window is wider. The agent logs a warning at startup.
 7. A corrupt local queue is quarantined and blocks claim/printing until an
    operator restores the backup or acknowledges it with an audit note.
 8. Legacy workers and PrintTest are disabled in durable mode. Socket writes
-   are bounded by `PrinterWriteTimeoutSeconds`; lease renewal and heartbeat
+   connect in `PrinterConnectTimeoutSeconds` (default 3) and writes are
+   bounded by `PrinterWriteTimeoutSeconds`; lease renewal and heartbeat
    run independently of the print gate. 401 keeps loops alive with backoff
    and offers re-login/re-pair without clearing the queue.
 
