@@ -116,6 +116,7 @@ internal static class Program
         await CheckAttemptResetRecordKeyAndZeroPagesAsync();
         await CheckPaperStartedAckAndTimeoutDisposeAsync();
         await CheckAmbiguousSignalAndRetryNoPaperAsync();
+        await CheckConcurrencyAuthClockPollPriorityRenewalAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -276,13 +277,15 @@ internal static class Program
             { PrintedAckFailures--; throw new Exception("network down"); }
             return Task.FromResult(new DurablePrintJob { Id = jobId, Status = stage == "Failed" ? "Failed" : "Printing" });
         }
-        public int RenewCalls;
+        public int RenewCalls; public bool ConflictOnRenew;
         public Task<PrintHeartbeatResponse> HeartbeatAsync(object statuses, CancellationToken ct) =>
             Task.FromResult(new PrintHeartbeatResponse());
         public Task<DurablePrintJob> RenewLeaseAsync(Guid jobId, string leaseToken,
             Guid? printAttemptId, CancellationToken ct)
         {
             RenewCalls++;
+            if (ConflictOnRenew)
+                throw new DurablePrintApiException(HttpStatusCode.Conflict, "lease lost");
             return Task.FromResult(new DurablePrintJob { Id = jobId, LeaseToken = leaseToken,
                 LeaseExpiresAtUtc = DateTime.UtcNow.AddMinutes(5), PrintAttemptId = printAttemptId });
         }
@@ -637,6 +640,91 @@ internal static class Program
         Check(!await coordinator.RetryAmbiguousNoPaperAsync(paperJob.Id, "operator",
                   "unsafe", CancellationToken.None) && prints == 1,
             "N7 retry is refused after paper started");
+        Directory.Delete(dir, true);
+    }
+
+
+    private static async Task CheckConcurrencyAuthClockPollPriorityRenewalAsync()
+    {
+        var store = new PrinterStatusStore();
+        await Task.WhenAll(Enumerable.Range(0, 200).Select(i => Task.Run(() =>
+        {
+            store.Set("printer-" + (i % 10), "status-" + i);
+            var snapshot = store.Snapshot();
+            if (snapshot.Count > 10) throw new InvalidOperationException("snapshot corrupt");
+        })));
+        Check(store.Snapshot().Count == 10, "N3 printer statuses are concurrent-safe");
+
+        var auth = new AuthRecoveryState();
+        var promptNow = DateTime.UtcNow;
+        Check(auth.ShouldPrompt(promptNow), "N4 first 401 prompt is allowed");
+        auth.RecordUnauthorized(); auth.RecordPromptDismissed(promptNow);
+        Check(!auth.ShouldPrompt(promptNow.AddMinutes(5)) &&
+              auth.ShouldPrompt(promptNow.AddMinutes(5), manual: true) &&
+              auth.ShouldPrompt(promptNow.AddMinutes(16)),
+            "N4 dismissed 401 dialog has cooldown; manual tray prompt bypasses");
+
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-n9-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        // Device clock ahead: lease looks expired locally, valid on server.
+        var aheadClock = new ServerClock();
+        aheadClock.Update(DateTime.UtcNow.AddHours(-2), DateTime.UtcNow);
+        var aheadJob = NewJob(405); aheadJob.LeaseExpiresAtUtc = DateTime.UtcNow.AddHours(-1);
+        var aheadQueue = new DurablePrintQueue(Path.Combine(dir, "ahead.json"));
+        var aheadPrints = 0;
+        var aheadCoordinator = new DurablePrintCoordinator(aheadQueue,
+            new FakeApi { NextJob = aheadJob },
+            async (j, context) => { await context.MarkPaperStarted(); aheadPrints++;
+                return DurableExecutionResult.Printed(false); },
+            null, null, null, aheadClock);
+        await aheadCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(aheadPrints == 1, "N9 device clock ahead does not supersede a server-valid lease");
+        // Device clock behind: lease looks valid locally, expired on server.
+        var behindClock = new ServerClock();
+        behindClock.Update(DateTime.UtcNow.AddHours(2), DateTime.UtcNow);
+        var behindJob = NewJob(406); behindJob.LeaseExpiresAtUtc = DateTime.UtcNow.AddHours(1);
+        var behindQueue = new DurablePrintQueue(Path.Combine(dir, "behind.json"));
+        var behindPrints = 0;
+        var behindCoordinator = new DurablePrintCoordinator(behindQueue,
+            new FakeApi { NextJob = behindJob },
+            (j, context) => { behindPrints++; return Task.FromResult(DurableExecutionResult.Printed(false)); },
+            null, null, null, behindClock);
+        await behindCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(behindPrints == 0 &&
+              behindQueue.Snapshot().Single().State == LocalPrintStates.Superseded,
+            "N9 device clock behind does not print on a server-expired lease");
+
+        var pollDelay = await DurablePollRunner.RunOnceAsync(
+            () => { throw new DurablePrintApiException(HttpStatusCode.Unauthorized, "401"); },
+            () => Task.FromResult(TimeSpan.FromSeconds(42)), null, null, TimeSpan.FromSeconds(15));
+        var poisonDelay = await DurablePollRunner.RunOnceAsync(
+            () => { throw new InvalidOperationException("poison poll"); },
+            () => Task.FromResult(TimeSpan.FromSeconds(42)), _ => { }, null, TimeSpan.FromSeconds(15));
+        Check(pollDelay == TimeSpan.FromSeconds(42) && poisonDelay == TimeSpan.FromSeconds(15),
+            "DurablePollLoop logic survives 401 and poison exceptions");
+
+        var priorityQueue = new DurablePrintQueue(Path.Combine(dir, "priority.json"));
+        var low = NewJob(407); low.Priority = 1; low.CreatedAtUtc = DateTime.UtcNow.AddMinutes(-5);
+        var high = NewJob(408); high.Priority = 10; high.CreatedAtUtc = DateTime.UtcNow;
+        priorityQueue.UpsertClaimed(low, DateTime.UtcNow);
+        priorityQueue.UpsertClaimed(high, DateTime.UtcNow);
+        Check(priorityQueue.Due(DateTime.UtcNow)[0].Job.Id == high.Id,
+            "priority ordering puts kitchen/high priority before older low priority");
+
+        var renewApi = new FakeApi { NextJob = NewJob(409), ConflictOnRenew = true };
+        var renewQueue = new DurablePrintQueue(Path.Combine(dir, "renew-conflict.json"));
+        var renewCoordinator = new DurablePrintCoordinator(renewQueue, renewApi,
+            async (j, context) =>
+            {
+                await context.MarkPaperStarted();
+                await Task.Delay(180, context.CancellationToken);
+                return DurableExecutionResult.Printed(false);
+            }, null, null, TimeSpan.FromMilliseconds(40));
+        await renewCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(renewApi.RenewCalls >= 1 &&
+              renewQueue.Snapshot().Single().State == LocalPrintStates.Ambiguous &&
+              !renewApi.Stages.Contains("Printed"),
+            "renewal conflict during printing holds Ambiguous without Printed ACK");
         Directory.Delete(dir, true);
     }
 

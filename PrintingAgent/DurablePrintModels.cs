@@ -33,11 +33,13 @@ namespace PrintingAgent
         public DateTime? LeaseExpiresAtUtc { get; set; }
         public DateTime CreatedAtUtc { get; set; }
         public string IdempotencyKey { get; set; }
+        public DateTime? ServerTimeUtc { get; set; }
     }
 
     public class ClaimPrintJobsResponse
     {
         public List<DurablePrintJob> Jobs { get; set; } = new List<DurablePrintJob>();
+        public DateTime? ServerTimeUtc { get; set; }
     }
 
     public class PrintHeartbeatResponse
