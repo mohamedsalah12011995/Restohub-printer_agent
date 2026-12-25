@@ -40,7 +40,13 @@ namespace PrintingAgent
 
                 if (apiRes?.Header?.Success == true)
                 {
-                    SaveAuth(apiRes.Data.ToString());
+                    if (!AuthTokenParser.TryExtract(apiRes.Data, out var token))
+                    {
+                        MessageBox.Show("Login response did not contain a valid token.");
+                        return;
+                    }
+
+                    SaveAuth(token);
 
                   //  MessageBox.Show("Login Successful");
 
