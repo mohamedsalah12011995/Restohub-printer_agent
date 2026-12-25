@@ -22,6 +22,7 @@ namespace PrintingAgent
         private readonly Action<string, string> _log;
         public int RecoveredAmbiguousCount { get; private set; }
         private List<LocalPrintJob> _jobs;
+        private readonly HashSet<Guid> _operatorInFlight = new HashSet<Guid>();
         public bool IsCorrupt { get; private set; }
         public string CorruptQuarantinePath { get; private set; }
         public string LoadError { get; private set; }
@@ -46,6 +47,33 @@ namespace PrintingAgent
         public IReadOnlyList<LocalPrintJob> Snapshot()
         {
             lock (_gate) return _jobs.Select(Clone).ToList();
+        }
+
+        public LocalPrintJob Get(Guid jobId)
+        {
+            lock (_gate)
+            {
+                var job = _jobs.FirstOrDefault(j => j.Job.Id == jobId);
+                return job == null ? null : Clone(job);
+            }
+        }
+
+        /// <summary>Lightweight poll signal; no JSON clone of queue history.</summary>
+        public List<Guid> AmbiguousJobIds()
+        {
+            lock (_gate) return _jobs
+                .Where(j => j.State == LocalPrintStates.Ambiguous)
+                .Select(j => j.Job.Id).ToList();
+        }
+
+        public bool TryBeginOperatorResolution(Guid jobId)
+        {
+            lock (_gate) return _operatorInFlight.Add(jobId);
+        }
+
+        public void EndOperatorResolution(Guid jobId)
+        {
+            lock (_gate) _operatorInFlight.Remove(jobId);
         }
 
         public bool UpsertClaimed(DurablePrintJob job, DateTime nowUtc)
@@ -83,6 +111,9 @@ namespace PrintingAgent
                         // A reissue must not inherit PaperStarted (N1) or
                         // completed-record progress from the prior attempt.
                         existing.PaperStarted = false;
+                        existing.PaperMarkerWritten = false;
+                        existing.PaperStartedAckAccepted = false;
+                        existing.PaperBytesWritten = false;
                         existing.PaperStartedAtUtc = null;
                         existing.CompletedRecordKeys = new System.Collections.Generic.List<string>();
                         existing.WhatsAppPending = false;
@@ -164,13 +195,16 @@ namespace PrintingAgent
             }
         }
 
-        public void RecordOperatorResolution(Guid jobId, string resolution, string note,
+        public bool RecordOperatorResolution(Guid jobId, string resolution, string note,
             string state, DateTime nowUtc, bool? whatsAppPending = null)
         {
             lock (_gate)
             {
                 var job = _jobs.FirstOrDefault(j => j.Job.Id == jobId);
-                if (job == null) return;
+                // Operator actions are valid only from Ambiguous. An
+                // unconditional write here could resurrect PrintedAcked as
+                // Claimed and make poll print the receipt a second time.
+                if (job == null || job.State != LocalPrintStates.Ambiguous) return false;
                 job.OperatorResolution = resolution;
                 job.OperatorNote = note;
                 job.OperatorResolvedAtUtc = nowUtc;
@@ -179,6 +213,7 @@ namespace PrintingAgent
                 job.LastError = note;
                 if (whatsAppPending.HasValue) job.WhatsAppPending = whatsAppPending.Value;
                 Save();
+                return true;
             }
         }
 
@@ -234,6 +269,27 @@ namespace PrintingAgent
                     job.PaperStarted = true;
                     job.PaperStartedAtUtc = nowUtc;
                 }
+                job.PaperMarkerWritten = true;
+                job.State = LocalPrintStates.Printing;
+                job.UpdatedAtUtc = nowUtc;
+                Save();
+            }
+        }
+
+        /// <summary>
+        /// Persist ACK acceptance and the point where the writer is about
+        /// to emit the first byte. This is deliberately separate from the
+        /// pre-ACK marker: marker-only means zero bytes were written.
+        /// </summary>
+        public void MarkPaperWriteStarting(Guid jobId, DateTime nowUtc,
+            bool ackAccepted)
+        {
+            lock (_gate)
+            {
+                var job = _jobs.FirstOrDefault(j => j.Job.Id == jobId);
+                if (job == null) throw new InvalidOperationException("Print job is not in the local queue.");
+                if (ackAccepted) job.PaperStartedAckAccepted = true;
+                job.PaperBytesWritten = true;
                 job.State = LocalPrintStates.Printing;
                 job.UpdatedAtUtc = nowUtc;
                 Save();
@@ -318,15 +374,21 @@ namespace PrintingAgent
             {
                 // Paper may or may not have exited. Never auto-reprint an
                 // ambiguous in-flight job; it stays visible for reconciliation.
-                if (job.PaperStarted && job.State != LocalPrintStates.PrintedPendingAck &&
-                    job.State != LocalPrintStates.PrintedAcked ||
-                    job.State == LocalPrintStates.Printing || job.State == LocalPrintStates.Spooled)
+                var terminal = job.State == LocalPrintStates.Superseded ||
+                    job.State == LocalPrintStates.Failed ||
+                    job.State == LocalPrintStates.DeadLetter ||
+                    job.State == LocalPrintStates.PrintedPendingAck ||
+                    job.State == LocalPrintStates.PrintedAcked;
+                if (!terminal && (job.PaperBytesWritten ||
+                    job.State == LocalPrintStates.Printing ||
+                    job.State == LocalPrintStates.Spooled))
                 {
                     job.State = LocalPrintStates.Ambiguous;
                     job.LastError = "Recovered after restart during printing; manual reconciliation required.";
                     RecoveredAmbiguousCount++;
                     _log("DurableQueue", "Ambiguous job recovered after restart: order " +
-                        job.Job.OrderId + ", paperStarted=" + job.PaperStarted +
+                        job.Job.OrderId + ", markerWritten=" + job.PaperMarkerWritten +
+                        ", bytesWritten=" + job.PaperBytesWritten +
                         "; operator decision required.");
                     changed = true;
                 }
@@ -376,6 +438,19 @@ namespace PrintingAgent
             var jobs = JsonConvert.DeserializeObject<List<LocalPrintJob>>(json);
             if (jobs == null || jobs.Any(j => j == null || j.Job == null || j.Job.Id == Guid.Empty))
                 throw new InvalidDataException("Durable print queue contains an invalid job record.");
+            foreach (var job in jobs)
+            {
+                // Pre-3.1 records have only PaperStarted. Treat that legacy
+                // marker conservatively as bytes-may-have-been-written.
+                if (job.PaperStarted && !job.PaperMarkerWritten &&
+                    !job.PaperStartedAckAccepted && !job.PaperBytesWritten)
+                {
+                    job.PaperMarkerWritten = true;
+                    job.PaperBytesWritten = true;
+                }
+                if (job.CompletedRecordKeys == null)
+                    job.CompletedRecordKeys = new List<string>();
+            }
             return jobs;
         }
 
