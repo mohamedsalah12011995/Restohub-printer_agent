@@ -9,6 +9,7 @@
     <PackageReference Include="Microsoft.AspNetCore.SignalR.Client" Version="7.0.3" />
     <PackageReference Include="Newtonsoft.Json" Version="13.0.2" />
     <Compile Include="..\..\PrintingAgent\AuthTokenParser.cs" Link="AuthTokenParser.cs" />
+    <Compile Include="..\..\PrintingAgent\AuthFailure.cs" Link="AuthFailure.cs" />
     <Compile Include="..\..\PrintingAgent\Models\ApiResult.cs" Link="ApiResult.cs" />
     <Compile Include="..\..\PrintingAgent\Models\Order\OrderRDLC.cs" Link="OrderRDLC.cs" />
   </ItemGroup>

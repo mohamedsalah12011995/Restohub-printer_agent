@@ -78,8 +78,14 @@ namespace PrintingAgent
         {
             try
             {
+                if (string.IsNullOrWhiteSpace(auth.Token))
+                    throw new InvalidOperationException("401 Unauthorized: login token is missing.");
+
                 Connection = new HubConnectionBuilder()
-                    .WithUrl(Setting.ServerURL + Setting.SignalrURL)
+                    .WithUrl(Setting.ServerURL + Setting.SignalrURL, options =>
+                    {
+                        options.AccessTokenProvider = () => Task.FromResult(auth.Token);
+                    })
                     .WithAutomaticReconnect()
                     .AddJsonProtocol()
                     .Build();
@@ -110,15 +116,7 @@ namespace PrintingAgent
 
                 Connection.Reconnected += async (id) =>
                 {
-                    var res = await Connection.InvokeAsync<string>(
-                        "Register",
-                        auth.BranchPrintingCode);
-
-                    this.Invoke(() =>
-                    {
-                        ChangeLabelInfo(statusLb, "Reconnect - " + res);
-                        status.Add(new LogEx("Reconnect", res, DateTime.Now));
-                    });
+                    await RegisterAsync("Reconnect");
                 };
 
                 Connection.Reconnecting += error =>
@@ -133,33 +131,58 @@ namespace PrintingAgent
 
                 Connection.Closed += error =>
                 {
-                    this.Invoke(() =>
-                    {
-                        ChangeLabelInfo(statusLb, "Connection Closed");
-                    });
-
+                    connected = false;
+                    var message = AuthFailure.IsUnauthorized(error)
+                        ? "Session expired. Please login again."
+                        : "Connection Closed";
+                    this.Invoke(() => ChangeLabelInfo(statusLb, message));
                     return Task.CompletedTask;
                 };
 
                 await Connection.StartAsync();
-
-                var reg = await Connection.InvokeAsync<string>(
-                    "Register",
-                    auth.BranchPrintingCode);
-
-                ChangeLabelInfo(statusLb, reg);
-
-                status.Add(new LogEx("Register", reg, DateTime.Now));
-
-                connected = true;
+                if (!await RegisterAsync("Register"))
+                    return;
                 await StartPrintingWorker();
                 await StartUnPrintingWorker();
             }
             catch (Exception ex)
             {
-                MessageBox.Show(ex.Message);
+                connected = false;
+                var message = AuthFailure.IsUnauthorized(ex)
+                    ? "Session expired. Please login again."
+                    : ex.Message;
+                logs.Add(new LogEx("SignalR", message, DateTime.Now));
+                ChangeLabelInfo(statusLb, message);
+                MessageBox.Show(message);
             }
 
+        }
+
+        private async Task<bool> RegisterAsync(string context)
+        {
+            try
+            {
+                var result = await Connection.InvokeAsync<string>(
+                    "Register",
+                    auth.BranchPrintingCode);
+                connected = true;
+                this.Invoke(() =>
+                {
+                    ChangeLabelInfo(statusLb, context == "Reconnect" ? "Reconnect - " + result : result);
+                    status.Add(new LogEx(context, result, DateTime.Now));
+                });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                connected = false;
+                var message = AuthFailure.IsUnauthorized(ex)
+                    ? "Session expired. Please login again."
+                    : "Register failed: " + ex.Message;
+                logs.Add(new LogEx(context, message, DateTime.Now));
+                this.Invoke(() => ChangeLabelInfo(statusLb, message));
+                return false;
+            }
         }
         #endregion
 
@@ -532,6 +555,11 @@ namespace PrintingAgent
 
             connected = false;
             await InitSignalR();
+            if (!connected)
+            {
+                btnStart.Enabled = true;
+                btnPause.Enabled = false;
+            }
         }
 
 

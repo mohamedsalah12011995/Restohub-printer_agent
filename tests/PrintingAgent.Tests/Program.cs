@@ -26,6 +26,11 @@ internal static class Program
         Check(!AuthTokenParser.TryExtract(null, out _), "null Data is rejected");
         Check(!AuthTokenParser.TryExtract(new { userId = 7 }, out _), "object without token is rejected");
 
+        Check(AuthFailure.IsUnauthorized(new Exception("Response status code does not indicate success: 401 (Unauthorized).")),
+            "SignalR 401 is classified as unauthorized");
+        Check(!AuthFailure.IsUnauthorized(new Exception("Connection refused")),
+            "network failure is not classified as unauthorized");
+
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
