@@ -44,6 +44,16 @@ internal static class Program
         await CheckWorkersStartTogetherAsync();
         Check(RetryPolicy.ShouldRetry(1) && RetryPolicy.ShouldRetry(4) && !RetryPolicy.ShouldRetry(5),
             "printer retry is bounded at five attempts");
+        var storedJson = JsonConvert.SerializeObject(
+            new Auth("branch-code", "user@example.com", "plain-password", Jwt, true)
+                .ToStored(value => "protected:" + value.Length));
+        Check(!storedJson.Contains("plain-password") && !storedJson.Contains(Jwt) &&
+              storedJson.Contains("ProtectedToken"),
+            "stored auth contains neither password nor plain JWT");
+        var restored = JsonConvert.DeserializeObject<Auth>(storedJson);
+        restored.RestoreToken(_ => Jwt);
+        Check(restored.Token == Jwt && restored.Password == string.Empty && !restored.IsAuth,
+            "stored auth restores token in memory only and requires login");
         Check(RetryPolicy.DelayForAttempt(1) == TimeSpan.FromSeconds(5) &&
               RetryPolicy.DelayForAttempt(2) == TimeSpan.FromSeconds(15) &&
               RetryPolicy.DelayForAttempt(3) == TimeSpan.FromSeconds(30) &&
