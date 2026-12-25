@@ -162,7 +162,7 @@ namespace PrintingAgent
             Func<Task<TimeSpan>> unauthorized,
             Action<Exception> log,
             Action success,
-            TimeSpan normalDelay)
+            TimeSpan normalDelay, CancellationToken token = default(CancellationToken))
         {
             try
             {
@@ -174,12 +174,112 @@ namespace PrintingAgent
             {
                 return await unauthorized().ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException ex)
+            {
+                // HttpClient.Timeout also surfaces as TaskCanceledException.
+                // Only the agent's own stop token may end the loop.
+                if (token.IsCancellationRequested) throw;
+                log?.Invoke(ex);
+                return normalDelay;
+            }
             catch (Exception ex)
             {
                 log?.Invoke(ex);
                 return normalDelay;
             }
+        }
+    }
+
+    /// <summary>One heartbeat iteration; transient HTTP timeout is not stop.</summary>
+    public static class DurableHeartbeatRunner
+    {
+        public static async Task<TimeSpan> RunOnceAsync(
+            Func<Task> heartbeat,
+            Func<Task<TimeSpan>> unauthorized,
+            Action<Exception> log,
+            TimeSpan normalDelay,
+            CancellationToken token)
+        {
+            try
+            {
+                await heartbeat().ConfigureAwait(false);
+                return normalDelay;
+            }
+            catch (DurablePrintApiException ex) when (ex.IsUnauthorized)
+            {
+                return await unauthorized().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex)
+            {
+                if (token.IsCancellationRequested) throw;
+                log?.Invoke(new TimeoutException(
+                    "Heartbeat timed out; loop continues.", ex));
+                return normalDelay;
+            }
+            catch (Exception ex)
+            {
+                log?.Invoke(ex);
+                return normalDelay;
+            }
+        }
+    }
+
+    /// <summary>Writes one log event to both in-memory ring and durable file.</summary>
+    public static class CompositeLogSink
+    {
+        public static Action<string, string> Create(
+            Action<string, string> ring, Action<string, string> durable) =>
+            (source, message) => { ring?.Invoke(source, message); durable?.Invoke(source, message); };
+    }
+
+    /// <summary>
+    /// Start/stop lifecycle: Stop marks stopping and can await loop exit;
+    /// Start during stopping waits for exit, then may enter. Duplicate Start
+    /// while running (not stopping) remains a no-op.
+    /// </summary>
+    public class AgentLifecycleGate
+    {
+        private readonly object _gate = new object();
+        private bool _running;
+        private bool _stopRequested;
+        private TaskCompletionSource<bool> _exited;
+        public bool IsRunning { get { lock (_gate) return _running; } }
+        public bool IsStopRequested { get { lock (_gate) return _stopRequested; } }
+        public bool TryEnter()
+        {
+            lock (_gate)
+            {
+                if (_running) return false;
+                _running = true;
+                _stopRequested = false;
+                _exited = new TaskCompletionSource<bool>(
+                    TaskCreationOptions.RunContinuationsAsynchronously);
+                return true;
+            }
+        }
+        public Task BeginStop()
+        {
+            lock (_gate)
+            {
+                _stopRequested = true;
+                return _running && _exited != null ? _exited.Task : Task.CompletedTask;
+            }
+        }
+        public Task WaitForExitAsync()
+        {
+            lock (_gate)
+                return _running && _exited != null ? _exited.Task : Task.CompletedTask;
+        }
+        public void Exit()
+        {
+            TaskCompletionSource<bool> exited;
+            lock (_gate)
+            {
+                _running = false;
+                exited = _exited;
+                _exited = null;
+            }
+            exited?.TrySetResult(true);
         }
     }
 

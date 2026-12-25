@@ -76,7 +76,7 @@ namespace PrintingAgent
         private DurablePrintCoordinator _durableCoordinator;
         private StoredPrintDevice _printDevice;
         private readonly LogoCache _logoCache = new LogoCache();
-        private readonly SingleFlightGate _initGate = new SingleFlightGate();
+        private readonly AgentLifecycleGate _initGate = new AgentLifecycleGate();
         private readonly PrinterStatusStore _printerStatuses = new PrinterStatusStore();
         private readonly ServerClock _serverClock = new ServerClock();
         private NotifyIcon _trayIcon;
@@ -90,6 +90,13 @@ namespace PrintingAgent
         {
             if (!_initGate.TryEnter())
             {
+                if (_initGate.IsStopRequested)
+                {
+                    logs.Add(new LogEx("SignalR", "Start requested while stopping; waiting for loops to exit.", DateTime.Now));
+                    await _initGate.WaitForExitAsync();
+                    await InitSignalR();
+                    return;
+                }
                 logs.Add(new LogEx("SignalR", "InitSignalR already running; duplicate start ignored.", DateTime.Now));
                 return;
             }
@@ -181,9 +188,15 @@ namespace PrintingAgent
                         () => StartUnPrintingWorker(_cts.Token));
                 }
             }
-            catch (OperationCanceledException)
+            catch (OperationCanceledException ex)
             {
                 connected = false;
+                var message = _cts != null && _cts.IsCancellationRequested
+                    ? "Agent stopped."
+                    : "Agent loops cancelled unexpectedly: " + ex.Message;
+                logs.Add(new LogEx("SignalR", message, DateTime.Now));
+                AgentLog.Write("SignalR", message);
+                ChangeLabelInfo(statusLb, message);
             }
             catch (Exception ex)
             {
@@ -231,7 +244,9 @@ namespace PrintingAgent
                 allowMissingPrintAttemptId: !Setting.RequirePaperStartedAck);
             _durableCoordinator = new DurablePrintCoordinator(_durableQueue, _durableClient,
                 ExecuteDurableJobAsync, SendDurableWhatsAppAsync,
-                (source, message) => logs.Add(new LogEx(source, message, DateTime.Now)),
+                CompositeLogSink.Create(
+                    (source, message) => logs.Add(new LogEx(source, message, DateTime.Now)),
+                    AgentLog.Write),
                 serverClock: _serverClock,
                 requirePaperStartedAck: Setting.RequirePaperStartedAck,
                 claimRejected: reason => this.Invoke(() =>
@@ -364,36 +379,45 @@ namespace PrintingAgent
                         () => HandleUnauthorizedAsync("Poll"),
                         ex => logs.Add(new LogEx("Poll", ex.Message, DateTime.Now)),
                         () => _authRecovery.RecordSuccess(),
-                        TimeSpan.FromSeconds(seconds));
+                        TimeSpan.FromSeconds(seconds), token);
                 }
-                catch (OperationCanceledException) { return; }
-                await Task.Delay(delay, token);
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+                try { await Task.Delay(delay, token); }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
             }
         }
 
         private async Task DurableHeartbeatLoopAsync(CancellationToken token)
         {
             // Independent of reconcile/print gate: a hung printer must not
-            // make the server think this agent is dead.
+            // make the server think this agent is dead. A transient
+            // HttpClient timeout is logged and the loop continues; only
+            // the agent stop token ends it.
             var seconds = Math.Max(5, Math.Min(60, Setting.DurablePollSeconds <= 0 ? 15 : Setting.DurablePollSeconds));
             while (!token.IsCancellationRequested)
             {
+                TimeSpan delay;
                 try
                 {
-                    var heartbeat = await _durableClient.HeartbeatAsync(
-                        _printerStatuses.Snapshot(), token);
-                    if (heartbeat != null)
-                        _serverClock.Update(heartbeat.ServerTimeUtc, DateTime.UtcNow);
+                    delay = await DurableHeartbeatRunner.RunOnceAsync(
+                        async () =>
+                        {
+                            var heartbeat = await _durableClient.HeartbeatAsync(
+                                _printerStatuses.Snapshot(), token);
+                            if (heartbeat != null)
+                                _serverClock.Update(heartbeat.ServerTimeUtc, DateTime.UtcNow);
+                        },
+                        () => HandleUnauthorizedAsync("Heartbeat"),
+                        ex =>
+                        {
+                            logs.Add(new LogEx("Heartbeat", ex.Message, DateTime.Now));
+                            AgentLog.Write("Heartbeat", ex.Message);
+                        },
+                        TimeSpan.FromSeconds(seconds), token);
                 }
-                catch (DurablePrintApiException ex) when (ex.IsUnauthorized)
-                {
-                    var delay = await HandleUnauthorizedAsync("Heartbeat");
-                    await Task.Delay(delay, token);
-                    continue;
-                }
-                catch (OperationCanceledException) { return; }
-                catch (Exception ex) { logs.Add(new LogEx("Heartbeat", ex.Message, DateTime.Now)); }
-                await Task.Delay(TimeSpan.FromSeconds(seconds), token);
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+                try { await Task.Delay(delay, token); }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
             }
         }
 
@@ -812,11 +836,15 @@ namespace PrintingAgent
         public async Task Stop()
         {
             connected = false;
+            var loopsExited = _initGate.BeginStop();
             if (_cts != null)
                 _cts.Cancel();
-
             if (Connection != null)
                 await Connection.DisposeAsync();
+            // Do not report stopped (or allow a fresh Start to be ignored)
+            // while poll/heartbeat/worker loops are still unwinding.
+            await loopsExited;
+            ChangeLabelInfo(statusLb, "Agent stopped.");
         }
 
         public static async Task<bool> SendWhatsAppMessage(byte[] pdf, string[] numbers,string orderNo, string idempotencyKey = null)
@@ -1087,15 +1115,18 @@ namespace PrintingAgent
             await SafeAsync.RunAsync(async () =>
             {
             StopPrinting = true;
-            btnStart.Enabled = true;
-            btnStart.Enabled = true;
+            btnStart.Enabled = false;
+            btnStop.Enabled = false;
             btnPause.Visible = true;
             btnPause.Enabled = false;
             btnContinue.Visible = false;
             connected = false;
-            // Connection.StopAsync();
-
-            await Stop();
+            try { await Stop(); }
+            finally
+            {
+                btnStart.Enabled = true;
+                btnStop.Enabled = true;
+            }
             }, ex => logs.Add(new LogEx("Stop", ex.Message, DateTime.Now)));
         }
 
