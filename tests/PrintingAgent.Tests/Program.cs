@@ -873,9 +873,11 @@ internal static class Program
         Check(SettingsValidator.Validate(defaults).Count == 0,
             "RequirePaperStartedAck=false is an explicit valid compatibility mode");
 
-        var offApi = new FakeApi { NextJob = NewJob(600), PaperStartedFailure = HttpStatusCode.NotImplemented,
+        var offJob = NewJob(600); offJob.PrintAttemptId = null;
+        var offApi = new FakeApi { NextJob = offJob, PaperStartedFailure = HttpStatusCode.NotImplemented,
             PaperStartedFailures = 10 };
-        var offQueue = new DurablePrintQueue(Path.Combine(dir, "off.json"));
+        var offQueue = new DurablePrintQueue(Path.Combine(dir, "off.json"),
+            allowMissingPrintAttemptId: true);
         var offPrints = 0;
         var offCoordinator = new DurablePrintCoordinator(offQueue, offApi,
             async (j, context) => { await context.MarkPaperStarted(); offPrints++;
@@ -883,8 +885,8 @@ internal static class Program
             requirePaperStartedAck: false);
         await offCoordinator.ReconcileAsync(CancellationToken.None);
         Check(offPrints == 1 && !offApi.Stages.Contains("PaperStarted") &&
-              offQueue.Snapshot().Count == 0,
-            "RequirePaperStartedAck=false prints without PaperStarted stage on old backend");
+              offQueue.Snapshot().Count == 0 && offCoordinator.RejectedClaimCount == 0,
+            "compat mode claim with printAttemptId=null prints once without PaperStarted");
 
         foreach (var status in new[] { HttpStatusCode.BadRequest, HttpStatusCode.NotImplemented,
                      HttpStatusCode.InternalServerError, HttpStatusCode.Conflict })
@@ -908,12 +910,68 @@ internal static class Program
         var nullJob = NewJob(700); nullJob.PrintAttemptId = null;
         var nullApi = new FakeApi { NextJob = nullJob };
         var nullQueue = new DurablePrintQueue(Path.Combine(dir, "null-attempt.json"));
-        var nullPrints = 0;
+        var nullPrints = 0; var nullLogs = new System.Collections.Generic.List<string>();
+        var nullSignals = new System.Collections.Generic.List<string>();
         var nullCoordinator = new DurablePrintCoordinator(nullQueue, nullApi,
-            (j, context) => { nullPrints++; return Task.FromResult(DurableExecutionResult.Printed(false)); });
+            (j, context) => { nullPrints++; return Task.FromResult(DurableExecutionResult.Printed(false)); },
+            log: (source, message) => nullLogs.Add(message),
+            claimRejected: reason => nullSignals.Add(reason));
         await nullCoordinator.ReconcileAsync(CancellationToken.None);
-        Check(nullPrints == 0 && nullQueue.Snapshot().Count == 0 && nullApi.Stages.Count == 0,
-            "claim with printAttemptId=null is rejected before queueing or printing");
+        Check(nullPrints == 0 && nullQueue.Snapshot().Count == 0 && nullApi.Stages.Count == 0 &&
+              nullCoordinator.RejectedClaimCount == 1 &&
+              nullCoordinator.LastRejectedClaimReason == "missing-print-attempt-id" &&
+              nullSignals.SequenceEqual(new[] { "missing-print-attempt-id" }) &&
+              nullLogs.Any(x => x.Contains("reason=missing-print-attempt-id") &&
+                                x.Contains("rejectedClaims=1")),
+            "strict claim printAttemptId=null is rejected audibly with log counter and UI signal");
+
+        // Compat Ambiguous/null: same claim never auto-reprints and
+        // retry-no-paper is refused; Return -> claim(null) is the exit.
+        var ambJob = NewJob(701); ambJob.PrintAttemptId = null;
+        var ambApi = new FakeApi { NextJob = ambJob };
+        var ambQueue = new DurablePrintQueue(Path.Combine(dir, "compat-ambiguous.json"),
+            allowMissingPrintAttemptId: true);
+        var ambPrints = 0;
+        var ambCoordinator = new DurablePrintCoordinator(ambQueue, ambApi,
+            async (j, context) => { await context.MarkPaperStarted(); ambPrints++;
+                return ambPrints == 1
+                    ? DurableExecutionResult.Ambiguous("socket failed after bytes")
+                    : DurableExecutionResult.Printed(false); },
+            requirePaperStartedAck: false);
+        await ambCoordinator.ReconcileAsync(CancellationToken.None);
+        var sameClaim = NewJob(701); sameClaim.Id = ambJob.Id;
+        sameClaim.PrintAttemptId = null; sameClaim.IdempotencyKey = ambJob.IdempotencyKey;
+        ambApi.NextJob = sameClaim;
+        await ambCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(ambPrints == 1 && ambQueue.Snapshot().Single().State == LocalPrintStates.Ambiguous &&
+              ambCoordinator.LastRejectedClaimReason == "ambiguous-same-attempt" &&
+              !await ambCoordinator.RetryAmbiguousNoPaperAsync(ambJob.Id, "operator",
+                  "no paper", CancellationToken.None),
+            "compat Ambiguous null-attempt never auto-reprints and retry-no-paper is refused");
+        Check(await ambCoordinator.ReturnAmbiguousToServerAsync(ambJob.Id, "operator",
+                  "checked: return for reissue", CancellationToken.None) &&
+              ambQueue.Snapshot().Single().State == LocalPrintStates.Superseded,
+            "compat Ambiguous null-attempt can Return to server");
+        var reissuedNull = NewJob(701); reissuedNull.Id = ambJob.Id;
+        reissuedNull.PrintAttemptId = null; reissuedNull.IdempotencyKey = ambJob.IdempotencyKey;
+        ambApi.NextJob = reissuedNull;
+        await ambCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(ambPrints == 2 && ambQueue.Snapshot().Count == 0,
+            "compat Returned job reclaimed with attempt=null resets markers and prints once");
+
+        var markJob = NewJob(702); markJob.PrintAttemptId = null;
+        var markApi = new FakeApi { NextJob = markJob };
+        var markQueue = new DurablePrintQueue(Path.Combine(dir, "compat-mark.json"),
+            allowMissingPrintAttemptId: true);
+        var markCoordinator = new DurablePrintCoordinator(markQueue, markApi,
+            async (j, context) => { await context.MarkPaperStarted();
+                return DurableExecutionResult.Ambiguous("paper in hand"); },
+            requirePaperStartedAck: false);
+        await markCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(await markCoordinator.ResolveAmbiguousAsPrintedAsync(markJob.Id, "operator",
+                  "paper in hand", CancellationToken.None) &&
+              markQueue.Snapshot().Count == 0,
+            "compat Ambiguous null-attempt can be marked printed");
         Directory.Delete(dir, true);
     }
 

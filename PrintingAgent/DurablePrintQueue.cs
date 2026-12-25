@@ -23,13 +23,16 @@ namespace PrintingAgent
         public int RecoveredAmbiguousCount { get; private set; }
         private List<LocalPrintJob> _jobs;
         private readonly HashSet<Guid> _operatorInFlight = new HashSet<Guid>();
+        public bool AllowMissingPrintAttemptId { get; }
         public bool IsCorrupt { get; private set; }
         public string CorruptQuarantinePath { get; private set; }
         public string LoadError { get; private set; }
 
         public DurablePrintQueue(string path, Func<string, string> protect = null,
-            Func<string, string> unprotect = null, Action<string, string> log = null)
+            Func<string, string> unprotect = null, Action<string, string> log = null,
+            bool allowMissingPrintAttemptId = false)
         {
+            AllowMissingPrintAttemptId = allowMissingPrintAttemptId;
             _log = log ?? ((a, b) => { });
             _path = path;
             _protect = protect ?? (v => v);
@@ -76,11 +79,25 @@ namespace PrintingAgent
             lock (_gate) _operatorInFlight.Remove(jobId);
         }
 
-        public bool UpsertClaimed(DurablePrintJob job, DateTime nowUtc)
+        public bool UpsertClaimed(DurablePrintJob job, DateTime nowUtc) =>
+            TryUpsertClaimed(job, nowUtc, out _);
+
+        public bool TryUpsertClaimed(DurablePrintJob job, DateTime nowUtc,
+            out string rejectionReason)
         {
-            if (IsCorrupt || job == null || job.Id == Guid.Empty ||
-                !job.PrintAttemptId.HasValue || job.PrintAttemptId.Value == Guid.Empty)
-                return false; // printAttemptId is mandatory; N1 reset depends on it.
+            rejectionReason = null;
+            if (IsCorrupt) { rejectionReason = "local-queue-corrupt"; return false; }
+            if (job == null || job.Id == Guid.Empty)
+            { rejectionReason = "invalid-job-id"; return false; }
+            if (!AllowMissingPrintAttemptId &&
+                (!job.PrintAttemptId.HasValue || job.PrintAttemptId.Value == Guid.Empty))
+            {
+                // Strict mode: printAttemptId is mandatory; N1 reset depends
+                // on it. Compatibility mode explicitly allows a legacy
+                // backend to omit it, with the documented weaker fencing.
+                rejectionReason = "missing-print-attempt-id";
+                return false;
+            }
             lock (_gate)
             {
                 var existing = Find(job);
@@ -91,7 +108,7 @@ namespace PrintingAgent
                     // must never make it printable again.
                     if (existing.State == LocalPrintStates.PrintedPendingAck ||
                         existing.State == LocalPrintStates.PrintedAcked)
-                        return false;
+                    { rejectionReason = "already-printed-locally"; return false; }
                     if (existing.State == LocalPrintStates.Ambiguous && !attemptChanged)
                     {
                         // Refresh the saved lease for operator resolution, but
@@ -100,14 +117,19 @@ namespace PrintingAgent
                         existing.ProtectedLeaseToken = Protect(job.LeaseToken);
                         existing.UpdatedAtUtc = nowUtc;
                         Save();
+                        rejectionReason = "ambiguous-same-attempt";
                         return false;
                     }
+                    var resetAttemptProgress = attemptChanged ||
+                        existing.State == LocalPrintStates.Superseded ||
+                        existing.State == LocalPrintStates.Failed ||
+                        existing.State == LocalPrintStates.DeadLetter;
                     existing.Job = job;
                     existing.ProtectedLeaseToken = Protect(job.LeaseToken);
                     existing.State = LocalPrintStates.Claimed;
                     existing.NextAttemptAtUtc = null;
                     existing.UpdatedAtUtc = nowUtc;
-                    if (attemptChanged)
+                    if (resetAttemptProgress)
                     {
                         // Paper/progress markers belong to one print attempt.
                         // A reissue must not inherit PaperStarted (N1) or

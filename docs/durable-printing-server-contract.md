@@ -53,10 +53,13 @@ Response `200`:
 
 - Claim is atomic: two agents/devices cannot claim the same job/attempt.
 - `id`, `deviceId`, and `printAttemptId` are **Guid strings**, never integers.
-- Every claim/reissue creates a **new, non-null `printAttemptId`**. It is
+- In strict mode (`RequirePaperStartedAck=true`, default) every
+  claim/reissue creates a **new, non-null `printAttemptId`**. It is
   **mandatory**: the agent rejects a claimed job with null/empty attempt
-  before queueing/printing because attempt reset (N1) depends on it. The
-  agent resets marker/ACK/bytes and all attempt-scoped progress when it changes.
+  before queueing/printing, logging `missing-print-attempt-id` with a
+  rejected-claim counter/status signal, because attempt reset (N1) depends
+  on it. The agent resets marker/ACK/bytes and all attempt-scoped progress
+  when it changes. Compatibility mode below is the only exception.
 - Priority order: higher `priority` first, then department/printer, then
   oldest `createdAtUtc`.
 - Replacement-device pairing must fence/revoke the old device for that
@@ -132,9 +135,15 @@ printer byte**) → `Spooled` → `Printed`. Terminal/operator stages:
   Other PaperStarted ACK failure ⇒ no byte, job held marker-only
   `Ambiguous` for audited no-paper retry/operator resolution.
 - `RequirePaperStartedAck=false` is an explicit temporary compatibility
-  mode for a backend without `PaperStarted`: no such stage is sent, the
-  local marker still precedes bytes, but the server has no mid-print
-  fencing signal and the duplicate window is wider.
+  mode for a backend without `PaperStarted` and possibly without
+  `printAttemptId`: null-attempt claims are accepted only here, no
+  `PaperStarted` stage is sent, the local marker still precedes bytes, but
+  the server has no mid-print fencing signal, N1 attempt reset is
+  unavailable, and the duplicate window is wider. Ambiguous null-attempt
+  jobs never auto-reprint and cannot use retry-no-paper; the only exits are
+  Return-to-server (local Superseded, then a fresh claim may print) or
+  Mark-printed. Any locally rejected claim is logged with reason +
+  rejected-claim counter and surfaced in status/tray, never silently dropped.
 - **`PaperStarted` is idempotent** for the same job + `printAttemptId` +
   current lease: repeating it after ACK loss returns
   `200 {status:"Printing",paperStarted:true}` and creates no copy.
@@ -159,7 +168,7 @@ printer byte**) → `Spooled` → `Printed`. Terminal/operator stages:
   per-job in-flight gate, renew lease first (409 ⇒ stays Ambiguous),
   conditional Ambiguous-only transition, then reprints the **same attempt**
   once. It does not depend on `Returned`. It is refused once bytes may
-  have been written.
+  have been written, and refused for compatibility-mode null attempts.
 
 ## Heartbeat
 

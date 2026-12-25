@@ -44,19 +44,25 @@ namespace PrintingAgent
         private readonly TimeSpan? _leaseRenewalInterval;
         private readonly ServerClock _serverClock;
         private readonly bool _requirePaperStartedAck;
+        private readonly Action<string> _claimRejected;
         private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
+        private int _rejectedClaimCount;
+        public int RejectedClaimCount => Volatile.Read(ref _rejectedClaimCount);
+        public string LastRejectedClaimReason { get; private set; }
 
         public DurablePrintCoordinator(DurablePrintQueue queue, IDurablePrintApi api,
             Func<LocalPrintJob, DurableExecutionContext, Task<DurableExecutionResult>> execute,
             Func<LocalPrintJob, CancellationToken, Task<bool>> sendWhatsApp = null,
             Action<string, string> log = null, TimeSpan? leaseRenewalInterval = null,
-            ServerClock serverClock = null, bool requirePaperStartedAck = true)
+            ServerClock serverClock = null, bool requirePaperStartedAck = true,
+            Action<string> claimRejected = null)
         {
             _queue = queue; _api = api; _execute = execute;
             _sendWhatsApp = sendWhatsApp; _log = log ?? ((a, b) => { });
             _leaseRenewalInterval = leaseRenewalInterval;
             _serverClock = serverClock ?? new ServerClock();
             _requirePaperStartedAck = requirePaperStartedAck;
+            _claimRejected = claimRejected;
         }
 
         public async Task ReconcileAsync(CancellationToken ct)
@@ -78,8 +84,28 @@ namespace PrintingAgent
                     _serverClock.Update(claim.ServerTimeUtc.Value, DateTime.UtcNow);
                 foreach (var job in claim?.Jobs ?? new System.Collections.Generic.List<DurablePrintJob>())
                 {
-                    try { _queue.UpsertClaimed(job, DateTime.UtcNow); }
-                    catch (Exception ex) { _log("DurablePrint", "Claimed job rejected locally: " + ex.Message); }
+                    try
+                    {
+                        if (!_queue.TryUpsertClaimed(job, DateTime.UtcNow, out var reason))
+                        {
+                            var count = Interlocked.Increment(ref _rejectedClaimCount);
+                            LastRejectedClaimReason = reason;
+                            _log("DurablePrint", "Claimed job rejected locally: job=" +
+                                job.Id + ", order=" + job.OrderId + ", reason=" + reason +
+                                ", rejectedClaims=" + count + ".");
+                            _claimRejected?.Invoke(reason);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        var count = Interlocked.Increment(ref _rejectedClaimCount);
+                        LastRejectedClaimReason = "local-queue-error";
+                        _log("DurablePrint", "Claimed job rejected locally: job=" +
+                            job.Id + ", order=" + job.OrderId +
+                            ", reason=local-queue-error, rejectedClaims=" + count +
+                            ": " + ex.Message);
+                        _claimRejected?.Invoke("local-queue-error");
+                    }
                 }
 
                 foreach (var job in _queue.Due(DateTime.UtcNow))
@@ -140,7 +166,11 @@ namespace PrintingAgent
             {
             var local = _queue.Get(jobId);
             if (local == null || local.State != LocalPrintStates.Ambiguous ||
-                local.PaperBytesWritten) return false;
+                local.PaperBytesWritten ||
+                !local.Job.PrintAttemptId.HasValue ||
+                local.Job.PrintAttemptId.Value == Guid.Empty) return false;
+            // Compatibility-mode null-attempt Ambiguous has no attempt fence
+            // for same-attempt retry; Return-to-server or Mark-printed only.
             // Operator asserts no paper exited and the durable marker agrees.
             // Renew fencing first; only then make the same attempt due again.
             // This does not depend on server Returned being implemented.
