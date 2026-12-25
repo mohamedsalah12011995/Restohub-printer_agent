@@ -120,7 +120,8 @@ namespace PrintingAgent
                 var ok = printed
                     ? await _coordinator.ResolveAmbiguousAsPrintedAsync(jobId.Value, Environment.UserName, _note.Text, CancellationToken.None)
                     : await _coordinator.ReturnAmbiguousToServerAsync(jobId.Value, Environment.UserName, _note.Text, CancellationToken.None, confirmDuplicateRisk);
-                MessageBox.Show(this, ok ? "Resolution recorded." : "Selected job is not Ambiguous.");
+                MessageBox.Show(this, ok ? "Resolution recorded." :
+                    (_coordinator.LastOperatorRefusalReason ?? "Selected job is not Ambiguous."));
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message); }
             RefreshList();
@@ -155,7 +156,8 @@ namespace PrintingAgent
             if (!_queue.IsCorrupt) { MessageBox.Show(this, "Queue is not corrupt."); return; }
             if (MessageBox.Show(this,
                     "Restore the last-known-good backup? It may be older than the quarantined queue; verify Ambiguous jobs afterwards.",
-                    "Restore queue backup", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                    "Restore queue backup", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             MessageBox.Show(this, _queue.RestoreBackup() ? "Backup restored." : "No valid backup could be restored.");
             RefreshList();
         }
@@ -165,7 +167,8 @@ namespace PrintingAgent
             if (!_queue.IsCorrupt || !RequireNote()) return;
             if (MessageBox.Show(this,
                     "Start with an empty local queue only after checking server jobs manually. The quarantined file is retained. Continue?",
-                    "Acknowledge corrupt queue", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                    "Acknowledge corrupt queue", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             MessageBox.Show(this, _queue.AcknowledgeCorruptQueue(Environment.UserName, _note.Text, DateTime.UtcNow)
                 ? "Corrupt queue acknowledged with audit record." : "Queue is not corrupt.");
             RefreshList();

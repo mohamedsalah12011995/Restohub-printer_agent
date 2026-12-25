@@ -93,7 +93,9 @@ namespace PrintingAgent
             // sending JSON null. A backend DTO with non-nullable Guid would
             // otherwise 400 every ACK/renew and silently stop printing.
             if (body["printAttemptId"] != null &&
-                body["printAttemptId"].Type == JTokenType.Null)
+                (body["printAttemptId"].Type == JTokenType.Null ||
+                 string.Equals((string)body["printAttemptId"],
+                     Guid.Empty.ToString(), StringComparison.OrdinalIgnoreCase)))
                 body.Remove("printAttemptId");
             body["agentCode"] = _agentCode?.Invoke();
             if (device != null && device.DeviceId != Guid.Empty &&

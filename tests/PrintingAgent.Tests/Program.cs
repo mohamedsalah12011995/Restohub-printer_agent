@@ -128,6 +128,7 @@ internal static class Program
         await CheckPaperStartedHttpBeforeWireAndRecordCallSiteAsync();
         await CheckLoopTimeoutLifecycleDurableLogAsync();
         await CheckReturnDuplicateRiskAndWhatsAppScopeAsync();
+        await CheckFinalInstantSmallItemsAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -258,6 +259,14 @@ internal static class Program
         await client.RenewLeaseAsync(Guid.NewGuid(), "lease-1", null, CancellationToken.None);
         Check(!handler.LastBody.Contains("printAttemptId"),
             "compat lease renew omits printAttemptId instead of sending JSON null");
+        await client.AckAsync(Guid.NewGuid(), "lease-1", "Received", null,
+            CancellationToken.None, Guid.Empty, false);
+        Check(!handler.LastBody.Contains("printAttemptId") &&
+              !handler.LastBody.Contains(Guid.Empty.ToString()),
+            "compat ACK omits Guid.Empty printAttemptId instead of sending 00000000");
+        await client.RenewLeaseAsync(Guid.NewGuid(), "lease-1", Guid.Empty, CancellationToken.None);
+        Check(!handler.LastBody.Contains("printAttemptId"),
+            "compat lease renew omits Guid.Empty printAttemptId");
         await client.RenewLeaseAsync(Guid.NewGuid(), "lease-1", attempt, CancellationToken.None);
         Check(handler.LastBody.Contains(attempt.ToString()),
             "strict lease renew still carries printAttemptId Guid");
@@ -1451,6 +1460,120 @@ internal static class Program
     private sealed class TestHub : Hub
     {
         public Task SendTwoArg(int orderId) => Clients.Caller.SendAsync("Print", orderId, null);
+    }
+
+
+    private static async Task CheckFinalInstantSmallItemsAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-final-small-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+
+        // Guid.Empty = absent in compat (prints once), missing in strict.
+        var emptyCompatJob = NewJob(1001); emptyCompatJob.PrintAttemptId = Guid.Empty;
+        var emptyCompatQueue = new DurablePrintQueue(Path.Combine(dir, "empty-compat.json"),
+            allowMissingPrintAttemptId: true);
+        var emptyPrints = 0;
+        var emptyCoordinator = new DurablePrintCoordinator(emptyCompatQueue,
+            new FakeApi { NextJob = emptyCompatJob },
+            async (j, context) => { await context.MarkPaperStarted(); emptyPrints++;
+                return DurableExecutionResult.Printed(false); },
+            requirePaperStartedAck: false);
+        await emptyCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(emptyPrints == 1 && emptyCompatQueue.Snapshot().Count == 0,
+            "compat claim printAttemptId=Guid.Empty is treated as absent and prints once");
+        var emptyStrictJob = NewJob(1002); emptyStrictJob.PrintAttemptId = Guid.Empty;
+        var emptyStrictQueue = new DurablePrintQueue(Path.Combine(dir, "empty-strict.json"));
+        Check(!emptyStrictQueue.TryUpsertClaimed(emptyStrictJob, DateTime.UtcNow, out var emptyReason) &&
+              emptyReason == "missing-print-attempt-id",
+            "strict claim printAttemptId=Guid.Empty is rejected as missing");
+
+        // Gate-held operator action shows its own reason, not a stale one.
+        var gateJob = NewJob(1003);
+        var gateQueue = new DurablePrintQueue(Path.Combine(dir, "gate.json"));
+        gateQueue.UpsertClaimed(gateJob, DateTime.UtcNow);
+        gateQueue.Transition(gateJob.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow);
+        var gateCoordinator = new DurablePrintCoordinator(gateQueue, new FakeApi(),
+            (j, context) => Task.FromResult(DurableExecutionResult.Printed(false)));
+        Check(!await gateCoordinator.RetryAmbiguousNoPaperAsync(Guid.NewGuid(),
+                  "operator", "note", CancellationToken.None) &&
+              gateCoordinator.LastOperatorRefusalReason.Contains("not Ambiguous"),
+            "operator refusal reason is set for non-Ambiguous job");
+        Check(gateQueue.TryBeginOperatorResolution(gateJob.Id), "operator gate can be held for test");
+        Check(!await gateCoordinator.RetryAmbiguousNoPaperAsync(gateJob.Id,
+                  "operator", "note", CancellationToken.None) &&
+              gateCoordinator.LastOperatorRefusalReason.Contains("already in progress"),
+            "double-click/gate-held retry shows in-progress reason, not stale reason");
+        gateQueue.EndOperatorResolution(gateJob.Id);
+
+        // already-printed-locally re-offers signal once, then dedupe.
+        var printedJob = NewJob(1004);
+        var printedApi = new FakeApi { NextJob = printedJob };
+        var printedQueue = new DurablePrintQueue(Path.Combine(dir, "printed.json"));
+        var printedSignals = new System.Collections.Generic.List<string>();
+        var printedPrints = 0;
+        var printedCoordinator = new DurablePrintCoordinator(printedQueue, printedApi,
+            async (j, context) => { await context.MarkPaperStarted(); printedPrints++;
+                return DurableExecutionResult.Printed(true); },
+            sendWhatsApp: (j, ct) => Task.FromResult(false),
+            claimRejected: reason => printedSignals.Add(reason));
+        await printedCoordinator.ReconcileAsync(CancellationToken.None);
+        for (var i = 0; i < 3; i++)
+        {
+            var again = NewJob(1004); again.Id = printedJob.Id;
+            again.PrintAttemptId = printedJob.PrintAttemptId;
+            again.IdempotencyKey = printedJob.IdempotencyKey;
+            printedApi.NextJob = again;
+            await printedCoordinator.ReconcileAsync(CancellationToken.None);
+        }
+        Check(printedPrints == 1 && printedCoordinator.RejectedClaimCount == 1 &&
+              printedSignals.SequenceEqual(new[] { "already-printed-locally" }),
+            "already-printed-locally re-offers dedupe counter/tray while WhatsApp pending");
+
+        // Printed ACK failure is logged; job stays PrintedPendingAck.
+        var printedAckJob = NewJob(1005);
+        var printedAckLogs = new System.Collections.Generic.List<string>();
+        var printedAckCoordinator = new DurablePrintCoordinator(
+            new DurablePrintQueue(Path.Combine(dir, "printed-ack.json")),
+            new FakeApi { NextJob = printedAckJob, AckFailureStage = "Printed" },
+            async (j, context) => { await context.MarkPaperStarted();
+                return DurableExecutionResult.Printed(false); },
+            log: (source, message) => printedAckLogs.Add(message));
+        await printedAckCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(printedAckLogs.Any(x => x.Contains("ACK failed") && x.Contains("stage=Printed") &&
+                  x.Contains("HTTP 400") && x.Contains(printedAckJob.Id.ToString())),
+            "Printed ACK failure is logged with job/order/stage/status");
+
+        // Returned failure is logged, clear to operator, stays Ambiguous.
+        var returnJob = NewJob(1006);
+        var returnQueue = new DurablePrintQueue(Path.Combine(dir, "return.json"));
+        returnQueue.UpsertClaimed(returnJob, DateTime.UtcNow);
+        returnQueue.Transition(returnJob.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow);
+        var returnLogs = new System.Collections.Generic.List<string>();
+        var returnCoordinator = new DurablePrintCoordinator(returnQueue,
+            new FakeApi { AckFailureStage = "Returned" },
+            (j, context) => Task.FromResult(DurableExecutionResult.Printed(false)),
+            log: (source, message) => returnLogs.Add(message));
+        Check(!await returnCoordinator.ReturnAmbiguousToServerAsync(returnJob.Id,
+                  "operator", "return it", CancellationToken.None) &&
+              returnQueue.Snapshot().Single().State == LocalPrintStates.Ambiguous &&
+              returnCoordinator.LastOperatorRefusalReason.Contains("remains Ambiguous") &&
+              returnLogs.Any(x => x.Contains("ACK failed") && x.Contains("stage=Returned") &&
+                  x.Contains("HTTP 400")),
+            "Returned failure is logged, operator-clear, and job remains Ambiguous");
+
+        // AgentLog rotation + retention are bounded.
+        var logDir = Path.Combine(dir, "logs"); Directory.CreateDirectory(logDir);
+        var oldLog = Path.Combine(logDir, "agent-20200101.jsonl");
+        File.WriteAllText(oldLog, "old");
+        File.SetLastWriteTimeUtc(oldLog, DateTime.UtcNow.AddDays(-30));
+        var logPath = Path.Combine(logDir, "agent-20261226.jsonl");
+        for (var i = 0; i < 8; i++)
+            AgentLog.WriteTo(logPath, "Test", new string('x', 200), 300, 2, 14);
+        Check(!File.Exists(oldLog) && File.Exists(logPath) &&
+              Directory.GetFiles(logDir, "agent-*.jsonl*").Length <= 3,
+            "AgentLog rotates at size cap, keeps bounded backups, prunes old daily logs");
+
+        Directory.Delete(dir, true);
     }
 
     private static void Check(bool condition, string name)
