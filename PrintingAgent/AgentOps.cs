@@ -1,0 +1,86 @@
+using Newtonsoft.Json;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.RegularExpressions;
+
+namespace PrintingAgent
+{
+    public static class SettingsValidator
+    {
+        public static List<string> Validate(Setting setting)
+        {
+            var errors = new List<string>();
+            if (setting == null) { errors.Add("Settings are missing."); return errors; }
+            if (!Uri.TryCreate(setting.ServerURL, UriKind.Absolute, out var server) ||
+                (server.Scheme != Uri.UriSchemeHttps &&
+                 !(server.Scheme == Uri.UriSchemeHttp && server.IsLoopback)))
+                errors.Add("ServerURL must be HTTPS (HTTP only for loopback).");
+            RequirePath(errors, setting.SignalrURL, "SignalrURL");
+            RequirePath(errors, setting.GetOrderRecipeAPI, "GetOrderRecipeAPI");
+            RequirePath(errors, setting.UpdateOrderPrintingStatusAPI, "UpdateOrderPrintingStatusAPI");
+            RequirePath(errors, setting.AuthAPI, "AuthAPI");
+            if (setting.DurableJobsEnabled)
+            {
+                RequirePath(errors, setting.PrintJobsAPI, "PrintJobsAPI");
+                if (setting.DurablePollSeconds < 5 || setting.DurablePollSeconds > 120)
+                    errors.Add("DurablePollSeconds must be between 5 and 120.");
+            }
+            return errors;
+        }
+
+        private static void RequirePath(List<string> errors, string value, string name)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value.Contains("REPLACE_WITH"))
+                errors.Add(name + " is not configured.");
+        }
+    }
+
+    /// <summary>Structured JSON-lines file log with secret redaction.</summary>
+    public static class AgentLog
+    {
+        private static readonly object Gate = new object();
+        public static string LogPath
+        {
+            get
+            {
+                var root = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+                return Path.Combine(root, "RestoHub", "PrintingAgent", "logs",
+                    "agent-" + DateTime.UtcNow.ToString("yyyyMMdd") + ".jsonl");
+            }
+        }
+
+        public static string Redact(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return value;
+            value = Regex.Replace(value,
+                "(?i)(bearer\\s+)[A-Za-z0-9._~+/=-]+", "$1[redacted]");
+            value = Regex.Replace(value,
+                "(?i)\"(token|password|deviceCredential|leaseToken|pairingCode)\"\\s*:\\s*\"[^\"]*\"",
+                "\"$1\":\"[redacted]\"");
+            value = Regex.Replace(value,
+                "(?i)(token|password|deviceCredential|leaseToken|pairingCode)=[^\\s&]+",
+                "$1=[redacted]");
+            return value;
+        }
+
+        public static void Write(string source, string message)
+        {
+            try
+            {
+                lock (Gate)
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(LogPath));
+                    var line = JsonConvert.SerializeObject(new
+                    {
+                        tsUtc = DateTime.UtcNow,
+                        source,
+                        message = Redact(message)
+                    });
+                    File.AppendAllText(LogPath, line + Environment.NewLine);
+                }
+            }
+            catch { /* logging must never break printing */ }
+        }
+    }
+}

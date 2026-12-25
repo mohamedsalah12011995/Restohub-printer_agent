@@ -77,6 +77,7 @@ namespace PrintingAgent
         private StoredPrintDevice _printDevice;
         private readonly Dictionary<string, byte[]> _logoCache = new Dictionary<string, byte[]>();
         private readonly Dictionary<string, string> _printerStatuses = new Dictionary<string, string>();
+        private NotifyIcon _trayIcon;
 
 
 
@@ -771,6 +772,14 @@ namespace PrintingAgent
                 if (File.Exists(settingsPath))
                 {
                     Setting = JsonConvert.DeserializeObject<Setting>(File.ReadAllText(settingsPath));
+                    var errors = SettingsValidator.Validate(Setting);
+                    foreach (var error in errors)
+                    {
+                        logs.Add(new LogEx("Settings", error, DateTime.Now));
+                        AgentLog.Write("Settings", error);
+                    }
+                    if (errors.Count > 0)
+                        MessageBox.Show("Configuration needs attention:\n" + string.Join("\n", errors));
                 }
                 else
                 {
@@ -792,6 +801,9 @@ namespace PrintingAgent
         private void Main_Load(object sender, EventArgs e)
         {
             GetSavedSettings();
+            ApplyAutoStart();
+            InitTrayIcon();
+            AgentLog.Write("Agent", "Started. DurableJobsEnabled=" + Setting.DurableJobsEnabled);
 
 
             Login lgn = new Login();
@@ -812,6 +824,42 @@ namespace PrintingAgent
             usernameLb.Text = auth.UserName;
 
             //  MessageBox.Show(String.Join(",", AutoResponse.Keys.Select(p => p.ToString()).ToArray()));
+        }
+
+        private void InitTrayIcon()
+        {
+            try
+            {
+                _trayIcon = new NotifyIcon
+                {
+                    Icon = Icon,
+                    Text = "RestoHub Printing Agent",
+                    Visible = true
+                };
+                var menu = new ContextMenuStrip();
+                menu.Items.Add("Show", null, (s, e) => { Show(); WindowState = FormWindowState.Normal; Activate(); });
+                menu.Items.Add("Exit", null, (s, e) => { _trayIcon.Visible = false; Application.Exit(); });
+                _trayIcon.ContextMenuStrip = menu;
+                _trayIcon.DoubleClick += (s, e) => { Show(); WindowState = FormWindowState.Normal; Activate(); };
+            }
+            catch (Exception ex) { AgentLog.Write("Tray", ex.Message); }
+        }
+
+        private void ApplyAutoStart()
+        {
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\Run", true))
+                {
+                    if (key == null) return;
+                    if (Setting.AutoStart)
+                        key.SetValue("RestoHubPrintingAgent", "\"" + Application.ExecutablePath + "\"");
+                    else
+                        key.DeleteValue("RestoHubPrintingAgent", false);
+                }
+            }
+            catch (Exception ex) { AgentLog.Write("AutoStart", ex.Message); }
         }
 
         private void CONNECTT_Click(object sender, EventArgs e)
