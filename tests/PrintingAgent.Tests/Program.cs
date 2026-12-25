@@ -117,6 +117,7 @@ internal static class Program
         await CheckPaperStartedAckAndTimeoutDisposeAsync();
         await CheckAmbiguousSignalAndRetryNoPaperAsync();
         await CheckConcurrencyAuthClockPollPriorityRenewalAsync();
+        await CheckTcpTransportMarkerBeforeBytesAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -241,7 +242,8 @@ internal static class Program
         Check(handler.LastBody.Contains(attempt.ToString()) && handler.LastBody.Contains("\"paperStarted\":true"),
             "ACK contract carries printAttemptId and paperStarted");
         var paired = await client.PairAsync("1234-5678", "PC", CancellationToken.None);
-        Check(paired.DeviceCredential == "cred-1" && handler.LastAuth == null,
+        Check(paired.DeviceCredential == "cred-1" && handler.LastAuth == null &&
+              handler.LastBody.Contains("agent-code") && !handler.LastBody.Contains("device-cred"),
             "pairing is anonymous by pairing code and returns credential once");
         var stored = JsonConvert.SerializeObject(new StoredPrintDevice
             { DeviceId = paired.DeviceId, DeviceCredential = paired.DeviceCredential,
@@ -725,6 +727,56 @@ internal static class Program
               renewQueue.Snapshot().Single().State == LocalPrintStates.Ambiguous &&
               !renewApi.Stages.Contains("Printed"),
             "renewal conflict during printing holds Ambiguous without Printed ACK");
+        Directory.Delete(dir, true);
+    }
+
+
+    private static async Task CheckTcpTransportMarkerBeforeBytesAsync()
+    {
+        // External loopback server: captures exact wire bytes and whether
+        // the marker file already existed when the first byte arrived.
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-tcp-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var portFile = Path.Combine(dir, "port.txt");
+        var bytesFile = Path.Combine(dir, "bytes.bin");
+        var markerFile = Path.Combine(dir, "marker.txt");
+        var script = Path.Combine(dir, "server.py");
+        File.WriteAllText(script,
+            "import socket,sys,os\n" +
+            "s=socket.socket(socket.AF_INET6);s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)\n" +
+            "s.bind(('::1',0));s.listen(1)\n" +
+            "open(sys.argv[1],'w').write(str(s.getsockname()[1]))\n" +
+            "c,_=s.accept();data=b'';marker=None\n" +
+            "while True:\n" +
+            " chunk=c.recv(4096)\n" +
+            " if not chunk: break\n" +
+            " if marker is None: marker=os.path.exists(sys.argv[3])\n" +
+            " data+=chunk\n" +
+            "open(sys.argv[2],'wb').write(data)\n" +
+            "open(sys.argv[3]+'.seen','w').write(str(marker))\n");
+        var psi = new System.Diagnostics.ProcessStartInfo
+        {
+            FileName = "python3",
+            Arguments = "\"" + script + "\" \"" + portFile + "\" \"" + bytesFile + "\" \"" + markerFile + "\"",
+            UseShellExecute = false, CreateNoWindow = true
+        };
+        using (var server = System.Diagnostics.Process.Start(psi))
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(10);
+            while (!File.Exists(portFile) && DateTime.UtcNow < deadline)
+                await Task.Delay(50);
+            var port = int.Parse(File.ReadAllText(portFile));
+            var outcome = await TcpPrinterTransport.SendAsync("::1", port,
+                new[] { new byte[] { 10, 20 }, new byte[] { 30 } },
+                TimeSpan.FromSeconds(5), CancellationToken.None,
+                () => { File.WriteAllText(markerFile, "paper-started"); return Task.CompletedTask; });
+            Check(server.WaitForExit(10000), "TCP transport server completed print connection");
+            var received = File.ReadAllBytes(bytesFile);
+            Check(outcome == NetworkPrintOutcome.Printed &&
+                  File.ReadAllText(markerFile + ".seen") == "True" &&
+                  received.SequenceEqual(new byte[] { 10, 20, 0x0A, 0x0A, 30, 0x1D, 0x56, 0x00 }),
+                "real TCP transport invokes marker before first wire byte and sends exact pages+cut");
+        }
         Directory.Delete(dir, true);
     }
 

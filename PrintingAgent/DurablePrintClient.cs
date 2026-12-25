@@ -80,8 +80,10 @@ namespace PrintingAgent
             }), true, ct);
 
         public Task<PairPrintDeviceResponse> PairAsync(string pairingCode, string deviceName, CancellationToken ct) =>
+            // Never send an existing/revoked device credential on pair;
+            // agentCode identifies the branch, pairing code is the secret.
             PostAsync<PairPrintDeviceResponse>("devices/pair",
-                new { pairingCode, deviceName }, false, ct);
+                new { pairingCode, deviceName, agentCode = _agentCode?.Invoke() }, false, ct);
 
         private object Body(object extra)
         {
