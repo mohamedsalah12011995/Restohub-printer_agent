@@ -15,6 +15,11 @@ namespace PrintingAgent
         public string AuthAPI;
         public string WhatsAppSendMessageAPI;
         public string WhatsAppSendDocumentAPI;
+        public bool DurableJobsEnabled;
+        public string PrintJobsAPI = "/api/PrintJobs";
+        public int DurablePollSeconds = 15;
+        public bool PromptForPairingCode = true;
+        public bool AutoStart;
 
         public Setting(string signalrURL, string getOrderRecipeAPI, string updateOrderPrintingStatusAPI, 
             string authAPI, string serverURL,string whatsAppSendMessageAPI, string whatsAppSendDocumentAPI)
