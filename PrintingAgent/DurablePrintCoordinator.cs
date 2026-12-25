@@ -49,6 +49,9 @@ namespace PrintingAgent
         private int _rejectedClaimCount;
         public int RejectedClaimCount => Volatile.Read(ref _rejectedClaimCount);
         public string LastRejectedClaimReason { get; private set; }
+        public string LastOperatorRefusalReason { get; private set; }
+        private readonly System.Collections.Generic.HashSet<string> _routineRejectionLogged =
+            new System.Collections.Generic.HashSet<string>();
 
         public DurablePrintCoordinator(DurablePrintQueue queue, IDurablePrintApi api,
             Func<LocalPrintJob, DurableExecutionContext, Task<DurableExecutionResult>> execute,
@@ -88,12 +91,30 @@ namespace PrintingAgent
                     {
                         if (!_queue.TryUpsertClaimed(job, DateTime.UtcNow, out var reason))
                         {
-                            var count = Interlocked.Increment(ref _rejectedClaimCount);
                             LastRejectedClaimReason = reason;
-                            _log("DurablePrint", "Claimed job rejected locally: job=" +
-                                job.Id + ", order=" + job.OrderId + ", reason=" + reason +
-                                ", rejectedClaims=" + count + ".");
-                            _claimRejected?.Invoke(reason);
+                            if (reason == "ambiguous-same-attempt")
+                            {
+                                // Routine: server re-offers an Ambiguous job
+                                // every poll until operator resolution. This
+                                // is expected fencing, not "no printing":
+                                // log once per job, no counter, no tray signal,
+                                // so the real claim-rejected signal stays credible.
+                                lock (_routineRejectionLogged)
+                                {
+                                    if (_routineRejectionLogged.Add(job.Id.ToString()))
+                                        _log("DurablePrint", "Claim for Ambiguous job " + job.Id +
+                                            " (order " + job.OrderId + ") held locally pending operator " +
+                                            "Return/Mark-printed; further identical polls are not signalled.");
+                                }
+                            }
+                            else
+                            {
+                                var count = Interlocked.Increment(ref _rejectedClaimCount);
+                                _log("DurablePrint", "Claimed job rejected locally: job=" +
+                                    job.Id + ", order=" + job.OrderId + ", reason=" + reason +
+                                    ", rejectedClaims=" + count + ".");
+                                _claimRejected?.Invoke(reason);
+                            }
                         }
                     }
                     catch (Exception ex)
@@ -176,10 +197,23 @@ namespace PrintingAgent
             try
             {
             var local = _queue.Get(jobId);
-            if (local == null || local.State != LocalPrintStates.Ambiguous ||
-                local.PaperBytesWritten ||
-                !local.Job.PrintAttemptId.HasValue ||
-                local.Job.PrintAttemptId.Value == Guid.Empty) return false;
+            if (local == null || local.State != LocalPrintStates.Ambiguous)
+            { LastOperatorRefusalReason = "Selected job is not Ambiguous."; return false; }
+            if (local.PaperBytesWritten)
+            {
+                LastOperatorRefusalReason =
+                    "Paper bytes may have been written; retry-no-paper is refused. " +
+                    "Check the printer, then Mark printed or Return with duplicate-risk confirmation.";
+                return false;
+            }
+            if (!local.Job.PrintAttemptId.HasValue ||
+                local.Job.PrintAttemptId.Value == Guid.Empty)
+            {
+                LastOperatorRefusalReason =
+                    "This job has no printAttemptId (compatibility mode), so same-attempt " +
+                    "retry-no-paper is not available. Use Return-to-server or Mark-printed.";
+                return false;
+            }
             // Compatibility-mode null-attempt Ambiguous has no attempt fence
             // for same-attempt retry; Return-to-server or Mark-printed only.
             // Operator asserts no paper exited and the durable marker agrees.
@@ -191,11 +225,21 @@ namespace PrintingAgent
                     local.Job.PrintAttemptId, ct).ConfigureAwait(false);
                 if (renewed != null) _queue.UpdateLease(renewed);
             }
-            catch (DurablePrintApiException ex) when (ex.IsConflict) { return false; }
+            catch (DurablePrintApiException ex) when (ex.IsConflict)
+            {
+                LastOperatorRefusalReason =
+                    "Lease could not be renewed (conflict); job remains Ambiguous.";
+                return false;
+            }
             if (!_queue.RecordOperatorResolution(jobId,
                 "RetryNoPaperBy:" + operatorName, note,
                 LocalPrintStates.Claimed, DateTime.UtcNow, false))
+            {
+                LastOperatorRefusalReason =
+                    "Job state changed before retry could be recorded; job remains Ambiguous.";
                 return false;
+            }
+            LastOperatorRefusalReason = null;
             _log("DurablePrint", "Operator retry for Ambiguous no-paper job " + jobId);
             await ReconcileAsync(ct).ConfigureAwait(false);
             return true;

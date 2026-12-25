@@ -100,7 +100,8 @@ namespace PrintingAgent
             if (jobId == null || !RequireNote()) return;
             var action = printed ? "mark this Ambiguous job PRINTED" : "RETURN this Ambiguous job to the server for reissue";
             if (MessageBox.Show(this, "Confirm: " + action + "?", "Operator decision",
-                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             var confirmDuplicateRisk = false;
             if (!printed)
             {
@@ -110,7 +111,7 @@ namespace PrintingAgent
                     if (MessageBox.Show(this,
                             "WARNING: Paper bytes = YES. Returning this job will reissue it and may print a DUPLICATE receipt. Confirm you checked the printer/paper and explicitly accept duplicate risk?",
                             "Duplicate print risk", MessageBoxButtons.YesNo,
-                            MessageBoxIcon.Stop) != DialogResult.Yes) return;
+                            MessageBoxIcon.Stop, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
                     confirmDuplicateRisk = true;
                 }
             }
@@ -135,13 +136,15 @@ namespace PrintingAgent
             { MessageBox.Show(this, "Retry is only for Ambiguous jobs with Paper bytes = no/marker only."); return; }
             if (MessageBox.Show(this,
                     "Confirm NO paper was printed for this job and retry the same attempt?",
-                    "Operator decision", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+                    "Operator decision", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
             try
             {
                 var ok = await _coordinator.RetryAmbiguousNoPaperAsync(
                     jobId.Value, Environment.UserName, _note.Text, CancellationToken.None);
                 MessageBox.Show(this, ok ? "Retry recorded and reconciliation started." :
-                    "Lease could not be renewed; job remains Ambiguous.");
+                    (_coordinator.LastOperatorRefusalReason ??
+                     "Retry refused; job remains Ambiguous."));
             }
             catch (Exception ex) { MessageBox.Show(this, ex.Message); }
             RefreshList();
