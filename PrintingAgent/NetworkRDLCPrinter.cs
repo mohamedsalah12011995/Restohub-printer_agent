@@ -49,7 +49,8 @@ namespace PrintingAgent
             var pages = new List<byte[]>();
             for (int i = 0; i < m_streams.Count; i++)
                 pages.Add(ConvertEmfToPrintData(m_streams[i]));
-            return await SendToNetworkPrinter(pages, ct, beforeFirstWrite, writeTimeout ?? TimeSpan.FromSeconds(15));
+            return await TcpPrinterTransport.SendAsync(m_printerIP, m_printerPort, pages,
+                writeTimeout ?? TimeSpan.FromSeconds(15), ct, beforeFirstWrite);
         }
 
         private void RenderReportToImages()
@@ -87,71 +88,9 @@ namespace PrintingAgent
             return stream;
         }
 
-        private async Task<NetworkPrintOutcome> SendToNetworkPrinter(
-            List<byte[]> pages, CancellationToken ct, Func<Task> beforeFirstWrite, TimeSpan writeTimeout)
-        {
-            var paperStarted = false;
-            try
-            {
-                if (!await IsPrinterActiveAsync(m_printerIP, m_printerPort))
-                    return NetworkPrintOutcome.FailedBeforePaper;
-                using (TcpClient client = new TcpClient())
-                {
-                    client.SendTimeout = (int)Math.Max(1000, writeTimeout.TotalMilliseconds);
-                    var connect = client.ConnectAsync(m_printerIP, m_printerPort);
-                    var completed = await Task.WhenAny(connect, Task.Delay(writeTimeout, ct));
-                    if (completed != connect || !client.Connected)
-                    {
-                        try { client.Close(); } catch { }
-                        return NetworkPrintOutcome.FailedBeforePaper;
-                    }
-                    using (NetworkStream stream = client.GetStream())
-                    {
-                        stream.WriteTimeout = client.SendTimeout;
-                        return await PrinterSocketWriter.WritePagesAsync(
-                            stream, pages, writeTimeout, ct, async () =>
-                            {
-                                paperStarted = true;
-                                if (beforeFirstWrite != null)
-                                    await beforeFirstWrite().ConfigureAwait(false);
-                            });
-                    }
-                }
-            }
-            catch
-            {
-                // Dispose/close failures after bytes were written are not
-                // FailedBeforePaper (N5); the marker is the source of truth.
-                return paperStarted
-                    ? NetworkPrintOutcome.AmbiguousAfterPaper
-                    : NetworkPrintOutcome.FailedBeforePaper;
-            }
-        }
-
-
         /// <summary>TCP reachability probe only; it does not prove paper state.</summary>
         public static Task<bool> ProbeAsync(string ip, int port) =>
-            new NetworkRDLCPrinter(ip, port).IsPrinterActiveAsync(ip, port);
-
-        private async Task<bool> IsPrinterActiveAsync(string ip, int port)
-        {
-            try
-            {
-                using var client = new TcpClient();
-
-                var connectTask = client.ConnectAsync(ip, port);
-
-                var timeoutTask = Task.Delay(2000);
-
-                var completed = await Task.WhenAny(connectTask, timeoutTask);
-
-                return completed == connectTask && client.Connected;
-            }
-            catch
-            {
-                return false;
-            }
-        }
+            TcpPrinterTransport.ProbeAsync(ip, port);
 
         private byte[] ConvertEmfToPrintData(Stream emfStream)
         {
