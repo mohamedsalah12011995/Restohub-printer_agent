@@ -105,13 +105,13 @@ namespace PrintingAgent
                 {
                     // Durable mode owns printing via claim; ignoring legacy
                     // here prevents the same event printing twice.
-                    if (Setting.DurableJobsEnabled) return;
+                    if (!DurableModePolicy.ShouldHandleLegacyPrint(Setting.DurableJobsEnabled)) return;
                     await EnqueuePrintAsync(orderId);
                 });
 
                 Connection.On<PrintJobWakeup>("PrintJobWakeup", async wakeup =>
                 {
-                    if (!Setting.DurableJobsEnabled || _durableCoordinator == null) return;
+                    if (!DurableModePolicy.ShouldHandleWakeup(Setting.DurableJobsEnabled) || _durableCoordinator == null) return;
                     await ReconcileDurableAsync("Wakeup");
                 });
 
