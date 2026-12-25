@@ -91,6 +91,13 @@ internal static class Program
         await CheckUnauthorizedPreservesQueueAsync();
         await CheckCorruptQueueAndOperatorAsync();
         await CheckSocketTimeoutAndLeaseRenewalAsync();
+        var recovery = new AuthRecoveryState();
+        Check(recovery.RecordUnauthorized() == TimeSpan.FromSeconds(5) &&
+              recovery.RecordUnauthorized() == TimeSpan.FromSeconds(10) &&
+              recovery.RecoveryNeeded, "401 recovery backs off instead of killing loops");
+        recovery.RecordSuccess();
+        Check(!recovery.RecoveryNeeded && recovery.Failures == 0,
+            "401 recovery resets after re-login/re-pair");
         var progressDir = Path.Combine(Path.GetTempPath(), "restohub-progress-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(progressDir);
         var progressPath = Path.Combine(progressDir, "q.json");
