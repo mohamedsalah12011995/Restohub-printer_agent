@@ -17,6 +17,13 @@ Never enable durable mode on only one side for a branch: backend flag off +
 agent durable means no jobs to claim; backend flag on + old agent means the
 old agent will not print (by design, that is the cutover).
 
+`RequirePaperStartedAck=true` is the default and requires the backend to
+implement the `PaperStarted` ACK stage plus mandatory `printAttemptId`.
+Setting it to `false` is a temporary compatibility mode for a backend that
+has durable claim/ACK but not `PaperStarted`: the local marker still
+precedes bytes, but the server receives no mid-print fencing signal, so the
+duplicate-print window is wider. The agent logs a warning at startup.
+
 ## Durable flow
 
 1. Optional one-time device pairing code prompt. The returned device

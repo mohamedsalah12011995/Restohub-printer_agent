@@ -119,6 +119,7 @@ internal static class Program
         await CheckConcurrencyAuthClockPollPriorityRenewalAsync();
         await CheckTcpTransportMarkerBeforeBytesAsync();
         await CheckOperatorGateAndMarkerOnlyAckFailureAsync();
+        await CheckRequirePaperStartedAckAndAttemptIdAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -178,7 +179,7 @@ internal static class Program
         Func<string,string> unprotect = v => System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(v.Substring(10)));
         var now = DateTime.UtcNow;
         var job = new DurablePrintJob { Id = Guid.NewGuid(), OrderId = 9, CompanyId = 1, BranchId = 2,
-            PrinterId = 3, Priority = 10, LeaseToken = "lease-secret", LeaseExpiresAtUtc = now.AddMinutes(2),
+            PrinterId = 3, Priority = 10, PrintAttemptId = Guid.NewGuid(), LeaseToken = "lease-secret", LeaseExpiresAtUtc = now.AddMinutes(2),
             CreatedAtUtc = now, IdempotencyKey = "v1:order:9:printer:3:copy:1:reason:OrderCreated" };
         var queue = new DurablePrintQueue(path, protect, unprotect);
         Check(queue.UpsertClaimed(job, now) && !File.ReadAllText(path).Contains("lease-secret"),
@@ -197,7 +198,7 @@ internal static class Program
         recovered.MarkWhatsAppSent(job.Id, now);
         Check(recovered.RemoveCompleted(job.Id) && recovered.Snapshot().Count == 0,
             "job removed only after Printed ACK and WhatsApp completion");
-        var ambiguous = new DurablePrintJob { Id = Guid.NewGuid(), OrderId = 10, LeaseToken = "x",
+        var ambiguous = new DurablePrintJob { Id = Guid.NewGuid(), OrderId = 10, PrintAttemptId = Guid.NewGuid(), LeaseToken = "x",
             CreatedAtUtc = now, IdempotencyKey = "k2" };
         recovered.UpsertClaimed(ambiguous, now);
         recovered.Transition(ambiguous.Id, LocalPrintStates.Printing, now);
@@ -300,7 +301,7 @@ internal static class Program
     private static DurablePrintJob NewJob(int order) => new DurablePrintJob
     {
         Id = Guid.NewGuid(), OrderId = order, CompanyId = 1, BranchId = 2, PrinterId = 3,
-        Priority = 10, LeaseToken = "lease", LeaseExpiresAtUtc = DateTime.UtcNow.AddMinutes(2),
+        Priority = 10, PrintAttemptId = Guid.NewGuid(), LeaseToken = "lease", LeaseExpiresAtUtc = DateTime.UtcNow.AddMinutes(2),
         CreatedAtUtc = DateTime.UtcNow, IdempotencyKey = "k" + order
     };
 
@@ -848,6 +849,64 @@ internal static class Program
         Check(supersededRecovered.Snapshot().Single().State == LocalPrintStates.Superseded &&
               !supersededRecovered.Snapshot().Single().PaperBytesWritten,
             "3.3 Superseded marker-only job stays Superseded after restart");
+        Directory.Delete(dir, true);
+    }
+
+
+    private static async Task CheckRequirePaperStartedAckAndAttemptIdAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-require-paper-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var defaults = new Setting("/PrintingHub", "/x", "/y", "/auth",
+            "https://example.com", "/w", "/d") { DurableJobsEnabled = true };
+        Check(defaults.RequirePaperStartedAck &&
+              SettingsValidator.Validate(defaults).Count == 0,
+            "RequirePaperStartedAck defaults on and validates");
+        defaults.RequirePaperStartedAck = false;
+        Check(SettingsValidator.Validate(defaults).Count == 0,
+            "RequirePaperStartedAck=false is an explicit valid compatibility mode");
+
+        var offApi = new FakeApi { NextJob = NewJob(600), PaperStartedFailure = HttpStatusCode.NotImplemented,
+            PaperStartedFailures = 10 };
+        var offQueue = new DurablePrintQueue(Path.Combine(dir, "off.json"));
+        var offPrints = 0;
+        var offCoordinator = new DurablePrintCoordinator(offQueue, offApi,
+            async (j, context) => { await context.MarkPaperStarted(); offPrints++;
+                return DurableExecutionResult.Printed(false); },
+            requirePaperStartedAck: false);
+        await offCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(offPrints == 1 && !offApi.Stages.Contains("PaperStarted") &&
+              offQueue.Snapshot().Count == 0,
+            "RequirePaperStartedAck=false prints without PaperStarted stage on old backend");
+
+        foreach (var status in new[] { HttpStatusCode.BadRequest, HttpStatusCode.NotImplemented,
+                     HttpStatusCode.InternalServerError, HttpStatusCode.Conflict })
+        {
+            var api = new FakeApi { NextJob = NewJob(601 + (int)status),
+                PaperStartedFailure = status, PaperStartedFailures = 1,
+                ConflictOnPaperStarted = status == HttpStatusCode.Conflict };
+            var queue = new DurablePrintQueue(Path.Combine(dir, "on-" + (int)status + ".json"));
+            var prints = 0;
+            var coordinator = new DurablePrintCoordinator(queue, api,
+                async (j, context) => { await context.MarkPaperStarted(); prints++;
+                    return DurableExecutionResult.Printed(false); });
+            await coordinator.ReconcileAsync(CancellationToken.None);
+            var held = queue.Snapshot().Single();
+            Check(prints == 0 && !held.PaperBytesWritten &&
+                  held.State == (status == HttpStatusCode.Conflict
+                      ? LocalPrintStates.Superseded : LocalPrintStates.Ambiguous),
+                "RequirePaperStartedAck=true blocks bytes on PaperStarted " + (int)status);
+        }
+
+        var nullJob = NewJob(700); nullJob.PrintAttemptId = null;
+        var nullApi = new FakeApi { NextJob = nullJob };
+        var nullQueue = new DurablePrintQueue(Path.Combine(dir, "null-attempt.json"));
+        var nullPrints = 0;
+        var nullCoordinator = new DurablePrintCoordinator(nullQueue, nullApi,
+            (j, context) => { nullPrints++; return Task.FromResult(DurableExecutionResult.Printed(false)); });
+        await nullCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(nullPrints == 0 && nullQueue.Snapshot().Count == 0 && nullApi.Stages.Count == 0,
+            "claim with printAttemptId=null is rejected before queueing or printing");
         Directory.Delete(dir, true);
     }
 

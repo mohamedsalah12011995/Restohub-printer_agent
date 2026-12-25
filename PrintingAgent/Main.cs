@@ -223,7 +223,14 @@ namespace PrintingAgent
             _durableCoordinator = new DurablePrintCoordinator(_durableQueue, _durableClient,
                 ExecuteDurableJobAsync, SendDurableWhatsAppAsync,
                 (source, message) => logs.Add(new LogEx(source, message, DateTime.Now)),
-                serverClock: _serverClock);
+                serverClock: _serverClock,
+                requirePaperStartedAck: Setting.RequirePaperStartedAck);
+            if (!Setting.RequirePaperStartedAck)
+            {
+                var warning = "RequirePaperStartedAck=false: durable printing will not send PaperStarted ACK; server has no mid-print fencing signal. Use only until backend supports PaperStarted.";
+                logs.Add(new LogEx("DurablePrint", warning, DateTime.Now));
+                AgentLog.Write("DurablePrint", warning);
+            }
             if (_durableQueue.IsCorrupt)
             {
                 var message = "Local print queue is corrupt and quarantined; claim/printing are blocked. Open Print queue to recover.";
