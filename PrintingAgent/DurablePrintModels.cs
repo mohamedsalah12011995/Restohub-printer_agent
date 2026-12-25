@@ -24,6 +24,7 @@ namespace PrintingAgent
         public int Priority { get; set; }
         public string Status { get; set; }
         public int AttemptCount { get; set; }
+        public Guid? PrintAttemptId { get; set; }
         [JsonProperty("leaseToken")]
         public string LeaseToken { get; set; }
         // Claim responses deserialize the lease; local queue serialization
@@ -80,6 +81,11 @@ namespace PrintingAgent
         public string LastError { get; set; }
         public bool WhatsAppPending { get; set; }
         public bool WhatsAppSent { get; set; }
+        public bool PaperStarted { get; set; }
+        public DateTime? PaperStartedAtUtc { get; set; }
+        public string OperatorResolution { get; set; }
+        public string OperatorNote { get; set; }
+        public DateTime? OperatorResolvedAtUtc { get; set; }
         public List<string> CompletedRecordKeys { get; set; } = new List<string>();
     }
 }

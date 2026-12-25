@@ -22,7 +22,7 @@ namespace PrintingAgent
     public interface IDurablePrintApi
     {
         Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct);
-        Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage, string error, CancellationToken ct);
+        Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage, string error, CancellationToken ct, Guid? printAttemptId = null, bool paperStarted = false);
         Task<PrintHeartbeatResponse> HeartbeatAsync(object printerStatuses, CancellationToken ct);
     }
 
@@ -52,11 +52,13 @@ namespace PrintingAgent
             }), true, ct);
 
         public Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage,
-            string error, CancellationToken ct) =>
+            string error, CancellationToken ct, Guid? printAttemptId = null, bool paperStarted = false) =>
             PostAsync<DurablePrintJob>(jobId + "/ack", Body(new
             {
                 leaseToken,
                 stage,
+                printAttemptId,
+                paperStarted,
                 error = string.IsNullOrWhiteSpace(error) ? null : Trim(error, 500)
             }), true, ct);
 

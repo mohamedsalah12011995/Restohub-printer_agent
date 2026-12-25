@@ -276,7 +276,7 @@ namespace PrintingAgent
             return records.Where(r => r.Printer?.Id == local.Job.PrinterId.Value).ToList();
         }
 
-        private async Task<DurableExecutionResult> ExecuteDurableJobAsync(LocalPrintJob local, CancellationToken ct)
+        private async Task<DurableExecutionResult> ExecuteDurableJobAsync(LocalPrintJob local, DurableExecutionContext context)
         {
             var records = SelectDurableRecords(await FetchPrintRecordsAsync(local.Job.OrderId), local);
             if (records.Count == 0)
@@ -301,12 +301,16 @@ namespace PrintingAgent
                     _durableQueue.MarkRecordCompleted(local.Job.Id, recordKey, DateTime.UtcNow);
                     continue;
                 }
-                var printed = await SendToPrinter(record, 1, scheduleRetry: false, local.Job);
+                var outcome = await SendToPrinterOutcome(record, 1, scheduleRetry: false, local.Job, context);
+                var printed = outcome == NetworkPrintOutcome.Printed;
                 _printerStatuses[(record.Printer.Id?.ToString() ?? record.Printer.IPAddress)] =
                     printed ? "SocketAccepted" : "OfflineOrFailed";
                 await MarkAsPrinted(local.Job.OrderId, printed, record.Printer.Name ?? record.Printer.IPAddress);
+                if (outcome == NetworkPrintOutcome.AmbiguousAfterPaper)
+                    return DurableExecutionResult.Ambiguous(
+                        "Paper may have started before socket failure: " + record.Printer.IPAddress);
                 if (!printed)
-                    return DurableExecutionResult.Failed("Printer offline or socket write failed: " + record.Printer.IPAddress);
+                    return DurableExecutionResult.Failed("Printer offline before paper started: " + record.Printer.IPAddress);
                 await SetPrintedOrderItems(record);
                 _durableQueue.MarkRecordCompleted(local.Job.Id, recordKey, DateTime.UtcNow);
                 if (record.Printer.IsDefault == true && !string.IsNullOrEmpty(record.PrintData.CustomerPhone))
@@ -485,30 +489,46 @@ namespace PrintingAgent
             await MarkAsSended(job.PrintData.Id, sent, job.PrintData.CustomerPhone);
         }
 
-        private async Task<bool> SendToPrinter(PrintRecord job,int times, bool scheduleRetry = true, DurablePrintJob durableJob = null)
+        private async Task<bool> SendToPrinter(PrintRecord job,int times, bool scheduleRetry = true, DurablePrintJob durableJob = null) =>
+            await SendToPrinterOutcome(job, times, scheduleRetry, durableJob, null) ==
+                NetworkPrintOutcome.Printed;
+
+        private async Task<NetworkPrintOutcome> SendToPrinterOutcome(PrintRecord job,int times,
+            bool scheduleRetry, DurablePrintJob durableJob, DurableExecutionContext context)
         {
             try
             {
                 var logo = await GetLogoAsync(durableJob, job);
-
                 if (job.PrintData.IsSelfOrder == true)
-                    return false;
-
+                    return NetworkPrintOutcome.FailedBeforePaper;
                 var deviceInfo = GetReportSize(job);
                 var report = GenerateReport(job, logo);
                 using (var printer = new NetworkRDLCPrinter(job.Printer.IPAddress, int.Parse(job.Printer.Port), deviceInfo))
                 {
-                    var printed = await printer.Print(report);
-                    if (!printed && scheduleRetry)
-                        SchedulePrinterRetry(job, times, "Printer offline or returned false");
-                    return printed;
+                    var outcome = await printer.PrintAsync(report,
+                        context?.CancellationToken ?? CancellationToken.None,
+                        context?.MarkPaperStarted);
+                    if (outcome == NetworkPrintOutcome.FailedBeforePaper && scheduleRetry)
+                        SchedulePrinterRetry(job, times, "Printer offline before paper started");
+                    if (outcome == NetworkPrintOutcome.AmbiguousAfterPaper)
+                    {
+                        logs.Add(new LogEx("SendToPrinter",
+                            "Ambiguous partial print; automatic retry suppressed for order #" + job.PrintData.Id,
+                            DateTime.Now));
+                        if (scheduleRetry)
+                            FailedPrints.Add(new FailedPrint(job.PrintData.Id,
+                                "Ambiguous partial print; manual reconciliation required", DateTime.Now));
+                    }
+                    return outcome;
                 }
             }
             catch (Exception ex)
             {
                 logs.Add(new LogEx("SendToPrinter", ex.Message, DateTime.Now));
+                // Exceptions before the network writer are pre-paper; the
+                // writer itself converts post-marker failures to Ambiguous.
                 if (scheduleRetry) SchedulePrinterRetry(job, times, ex.Message);
-                return false;
+                return NetworkPrintOutcome.FailedBeforePaper;
             }
         }
 

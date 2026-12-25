@@ -52,9 +52,18 @@ namespace PrintingAgent
                 {
                     // Duplicate wake-up/claim for a job already printed locally
                     // must never make it printable again.
+                    if (existing.State == LocalPrintStates.Ambiguous)
+                    {
+                        // Refresh the saved lease for operator resolution, but
+                        // never make an ambiguous paper attempt printable again.
+                        existing.Job = job;
+                        existing.ProtectedLeaseToken = Protect(job.LeaseToken);
+                        existing.UpdatedAtUtc = nowUtc;
+                        Save();
+                        return false;
+                    }
                     if (existing.State == LocalPrintStates.PrintedPendingAck ||
-                        existing.State == LocalPrintStates.PrintedAcked ||
-                        existing.State == LocalPrintStates.Ambiguous)
+                        existing.State == LocalPrintStates.PrintedAcked)
                         return false;
                     existing.Job = job;
                     existing.ProtectedLeaseToken = Protect(job.LeaseToken);
@@ -109,6 +118,27 @@ namespace PrintingAgent
                 job.LastError = error;
                 job.NextAttemptAtUtc = nextAttemptAtUtc;
                 if (whatsAppPending.HasValue) job.WhatsAppPending = whatsAppPending.Value;
+                Save();
+            }
+        }
+
+        /// <summary>
+        /// Persist the point of no return. This must complete (including
+        /// Flush(true) in Save) before the first byte is written to a printer.
+        /// </summary>
+        public void MarkPaperStarted(Guid jobId, DateTime nowUtc)
+        {
+            lock (_gate)
+            {
+                var job = _jobs.FirstOrDefault(j => j.Job.Id == jobId);
+                if (job == null) throw new InvalidOperationException("Print job is not in the local queue.");
+                if (!job.PaperStarted)
+                {
+                    job.PaperStarted = true;
+                    job.PaperStartedAtUtc = nowUtc;
+                }
+                job.State = LocalPrintStates.Printing;
+                job.UpdatedAtUtc = nowUtc;
                 Save();
             }
         }
@@ -191,7 +221,9 @@ namespace PrintingAgent
             {
                 // Paper may or may not have exited. Never auto-reprint an
                 // ambiguous in-flight job; it stays visible for reconciliation.
-                if (job.State == LocalPrintStates.Printing || job.State == LocalPrintStates.Spooled)
+                if (job.PaperStarted && job.State != LocalPrintStates.PrintedPendingAck &&
+                    job.State != LocalPrintStates.PrintedAcked ||
+                    job.State == LocalPrintStates.Printing || job.State == LocalPrintStates.Spooled)
                 {
                     job.State = LocalPrintStates.Ambiguous;
                     job.LastError = "Recovered after restart during printing; manual reconciliation required.";

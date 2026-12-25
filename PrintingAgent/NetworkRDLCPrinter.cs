@@ -8,10 +8,13 @@ using System.IO;
 using System.Linq;
 using System.Net.Sockets;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace PrintingAgent
 {
+    public enum NetworkPrintOutcome { Printed, FailedBeforePaper, AmbiguousAfterPaper }
+
     public class NetworkRDLCPrinter : IDisposable
     {
         private int m_currentPageIndex;
@@ -35,16 +38,20 @@ namespace PrintingAgent
         /// <summary>
         /// Print RDLC report directly to network printer
         /// </summary>
-        public async Task<bool> Print(LocalReport report)
+        public async Task<bool> Print(LocalReport report) =>
+            await PrintAsync(report, CancellationToken.None, null) == NetworkPrintOutcome.Printed;
+
+        public async Task<NetworkPrintOutcome> PrintAsync(LocalReport report,
+            CancellationToken ct, Action beforeFirstWrite)
         {
-            // Step 1: Setup and render the report
             m_report = report;
-
-            // Step 2: Render report to EMF images
             RenderReportToImages();
-
-            // Step 3: Send images to network printer via TCP/IP
-         return  await  SendToNetworkPrinter();
+            // Convert every page before connecting: rendering/conversion
+            // failures are still safely Failed because no byte was written.
+            var pages = new List<byte[]>();
+            for (int i = 0; i < m_streams.Count; i++)
+                pages.Add(ConvertEmfToPrintData(m_streams[i]));
+            return await SendToNetworkPrinter(pages, ct, beforeFirstWrite);
         }
 
         private void RenderReportToImages()
@@ -82,46 +89,48 @@ namespace PrintingAgent
             return stream;
         }
 
-        private async Task<bool> SendToNetworkPrinter()
+        private async Task<NetworkPrintOutcome> SendToNetworkPrinter(
+            List<byte[]> pages, CancellationToken ct, Action beforeFirstWrite)
         {
+            var paperStarted = false;
+            try
+            {
+                if (!await IsPrinterActiveAsync(m_printerIP, m_printerPort))
+                    return NetworkPrintOutcome.FailedBeforePaper;
                 using (TcpClient client = new TcpClient())
                 {
-                if (! await IsPrinterActiveAsync(m_printerIP, m_printerPort))
-                {
-                    Console.WriteLine("❌ Printer offline");
-                    return false;
-                }
-
-                client.Connect(m_printerIP, m_printerPort);
-                   // Console.WriteLine($"✅ Connected to printer at {m_printerIP}:{m_printerPort}");
-
+                    await client.ConnectAsync(m_printerIP, m_printerPort);
                     using (NetworkStream stream = client.GetStream())
                     {
-                        // Process each page of the report
-                        for (int pageIndex = 0; pageIndex < m_streams.Count; pageIndex++)
+                        for (int pageIndex = 0; pageIndex < pages.Count; pageIndex++)
                         {
-                            // Convert EMF image to ESC/POS printable format
-                            byte[] imageData = ConvertEmfToPrintData(m_streams[pageIndex]);
-                            stream.Write(imageData, 0, imageData.Length);
-
-                            // Add page feed between pages
-                            if (pageIndex < m_streams.Count - 1)
+                            if (!paperStarted)
                             {
-                                stream.Write(new byte[] { 0x0A, 0x0A }, 0, 2); // Line feeds
+                                // Durable marker must flush before first byte.
+                                beforeFirstWrite?.Invoke();
+                                paperStarted = true;
                             }
+                            await stream.WriteAsync(pages[pageIndex], 0, pages[pageIndex].Length, ct);
+                            if (pageIndex < pages.Count - 1)
+                                await stream.WriteAsync(new byte[] { 0x0A, 0x0A }, 0, 2, ct);
                         }
-
-                        // Send cut command (Full cut: GS V 0)
-                        byte[] cutCommand = new byte[] { 0x1D, 0x56, 0x00 };
-                        stream.Write(cutCommand, 0, cutCommand.Length);
-
-                        stream.Flush();
+                        if (!paperStarted)
+                        {
+                            beforeFirstWrite?.Invoke();
+                            paperStarted = true;
+                        }
+                        await stream.WriteAsync(new byte[] { 0x1D, 0x56, 0x00 }, 0, 3, ct);
+                        await stream.FlushAsync(ct);
                     }
-
-                    client.Close();
                 }
- 
-                return true;
+                return NetworkPrintOutcome.Printed;
+            }
+            catch
+            {
+                return paperStarted
+                    ? NetworkPrintOutcome.AmbiguousAfterPaper
+                    : NetworkPrintOutcome.FailedBeforePaper;
+            }
         }
 
 
