@@ -122,6 +122,7 @@ internal static class Program
         await CheckRequirePaperStartedAckAndAttemptIdAsync();
         CheckRetentionAndLightweightAmbiguousSignal();
         await CheckLeaseTokenRotationAsync();
+        await CheckWhatsAppIdempotencyAndConnectTimeoutAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -540,7 +541,7 @@ internal static class Program
             var outcome = await PrinterSocketWriter.WritePagesAsync(stream,
                 new byte[0][], TimeSpan.FromSeconds(1), CancellationToken.None,
                 () => { marker = true; return Task.CompletedTask; });
-            Check(outcome == NetworkPrintOutcome.FailedBeforePaper && !marker && stream.Length == 0,
+        Check(outcome == NetworkPrintOutcome.FailedBeforePaper && !marker && stream.Length == 0,
                 "N14 zero-page report fails before paper without marker or cut bytes");
         }
         Directory.Delete(dir, true);
@@ -968,6 +969,54 @@ internal static class Program
               paperIndex >= 0 && api.AckTokens[paperIndex].StartsWith("rotated-") &&
               api.AckTokens.Last().StartsWith("rotated-") && queue.Snapshot().Count == 0,
             "3.5 renew may rotate lease token; ACK/renew always use latest queue token");
+        Directory.Delete(dir, true);
+    }
+
+
+    private static async Task CheckWhatsAppIdempotencyAndConnectTimeoutAsync()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "restohub-whatsapp-connect-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var path = Path.Combine(dir, "q.json");
+        var queue = new DurablePrintQueue(path);
+        var job = NewJob(1000);
+        var api = new FakeApi { NextJob = job };
+        var keys = new System.Collections.Generic.List<string>();
+        var persistedBeforeSend = false;
+        var coordinator = new DurablePrintCoordinator(queue, api,
+            async (j, context) => { await context.MarkPaperStarted();
+                return DurableExecutionResult.Printed(true); },
+            (j, ct) =>
+            {
+                keys.Add(j.WhatsAppIdempotencyKey);
+                persistedBeforeSend = File.ReadAllText(path).Contains(j.WhatsAppIdempotencyKey);
+                if (keys.Count == 1)
+                    throw new InvalidOperationException("crash after WhatsApp send, before MarkSent");
+                return Task.FromResult(true);
+            });
+        await coordinator.ReconcileAsync(CancellationToken.None);
+        var recovered = new DurablePrintQueue(path);
+        var recoveredCoordinator = new DurablePrintCoordinator(recovered, api,
+            (j, context) => Task.FromResult(DurableExecutionResult.Printed(true)),
+            (j, ct) => { keys.Add(j.WhatsAppIdempotencyKey); return Task.FromResult(true); });
+        await recoveredCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(keys.Count == 2 && keys[0] == keys[1] && persistedBeforeSend &&
+              keys[0].Contains(job.Id.ToString()) && recovered.Snapshot().Count == 0,
+            "N13 WhatsApp idempotency key is persisted before send and stable after crash/restart");
+
+        var settings = new Setting("/PrintingHub", "/x", "/y", "/auth",
+            "https://example.com", "/w", "/d") { DurableJobsEnabled = true };
+        Check(settings.PrinterConnectTimeoutSeconds == 3 &&
+              SettingsValidator.Validate(settings).Count == 0,
+            "3.4 printer connect timeout defaults to 3s separately from write timeout");
+        var closed = false;
+        var started = DateTime.UtcNow;
+        var connected = await TcpPrinterTransport.ConnectBoundedAsync(
+            () => Task.Delay(Timeout.Infinite), TimeSpan.FromMilliseconds(200),
+            CancellationToken.None, () => closed = true);
+        Check(!connected && closed &&
+              DateTime.UtcNow - started < TimeSpan.FromSeconds(3),
+            "3.4 offline printer connect fails on short connect timeout, not write timeout");
         Directory.Delete(dir, true);
     }
 

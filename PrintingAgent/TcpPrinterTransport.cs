@@ -14,7 +14,7 @@ namespace PrintingAgent
     {
         public static async Task<NetworkPrintOutcome> SendAsync(string ip, int port,
             IList<byte[]> pages, TimeSpan timeout, CancellationToken ct,
-            Func<Task> beforeFirstWrite)
+            Func<Task> beforeFirstWrite, TimeSpan? connectTimeout = null)
         {
             var paperStarted = false;
             try
@@ -24,14 +24,13 @@ namespace PrintingAgent
                 using (var client = new TcpClient())
                 {
                     client.SendTimeout = (int)Math.Max(1000, timeout.TotalMilliseconds);
-                    var connect = client.ConnectAsync(ip, port);
-                    var completed = await Task.WhenAny(connect, Task.Delay(timeout, ct))
+                    var connected = await ConnectBoundedAsync(
+                        () => client.ConnectAsync(ip, port),
+                        connectTimeout ?? timeout, ct,
+                        () => { try { client.Close(); } catch { } })
                         .ConfigureAwait(false);
-                    if (completed != connect || !client.Connected)
-                    {
-                        try { client.Close(); } catch { }
+                    if (!connected || !client.Connected)
                         return NetworkPrintOutcome.FailedBeforePaper;
-                    }
                     using (var stream = client.GetStream())
                     {
                         stream.WriteTimeout = client.SendTimeout;
@@ -51,6 +50,21 @@ namespace PrintingAgent
                     ? NetworkPrintOutcome.AmbiguousAfterPaper
                     : NetworkPrintOutcome.FailedBeforePaper;
             }
+        }
+
+        public static async Task<bool> ConnectBoundedAsync(Func<Task> connect,
+            TimeSpan connectTimeout, CancellationToken ct, Action close)
+        {
+            var task = connect();
+            var completed = await Task.WhenAny(task, Task.Delay(connectTimeout, ct))
+                .ConfigureAwait(false);
+            if (completed != task)
+            {
+                close?.Invoke();
+                return false;
+            }
+            await task.ConfigureAwait(false);
+            return true;
         }
 
         /// <summary>TCP reachability probe only; it does not prove paper state.</summary>

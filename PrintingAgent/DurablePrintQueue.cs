@@ -120,6 +120,7 @@ namespace PrintingAgent
                         existing.CompletedRecordKeys = new System.Collections.Generic.List<string>();
                         existing.WhatsAppPending = false;
                         existing.WhatsAppSent = false;
+                        existing.WhatsAppIdempotencyKey = null;
                         existing.LastError = null;
                     }
                 }
@@ -306,6 +307,23 @@ namespace PrintingAgent
                 job.State = LocalPrintStates.Printing;
                 job.UpdatedAtUtc = nowUtc;
                 Save();
+            }
+        }
+
+        public string EnsureWhatsAppIdempotencyKey(Guid jobId, DateTime nowUtc)
+        {
+            lock (_gate)
+            {
+                var job = _jobs.FirstOrDefault(j => j.Job.Id == jobId);
+                if (job == null) return null;
+                if (string.IsNullOrEmpty(job.WhatsAppIdempotencyKey))
+                {
+                    job.WhatsAppIdempotencyKey = "restohub-whatsapp:" + job.Job.Id +
+                        ":" + job.Job.PrintAttemptId;
+                    job.UpdatedAtUtc = nowUtc;
+                    Save(); // persisted before any WhatsApp send attempt
+                }
+                return job.WhatsAppIdempotencyKey;
             }
         }
 
