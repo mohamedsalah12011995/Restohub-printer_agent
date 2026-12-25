@@ -126,6 +126,29 @@ namespace PrintingAgent
             }
         }
 
+        public bool IsRecordCompleted(Guid jobId, string recordKey)
+        {
+            lock (_gate)
+            {
+                var job = _jobs.FirstOrDefault(j => j.Job.Id == jobId);
+                return job != null && job.CompletedRecordKeys != null &&
+                       job.CompletedRecordKeys.Contains(recordKey);
+            }
+        }
+
+        public void MarkRecordCompleted(Guid jobId, string recordKey, DateTime nowUtc)
+        {
+            lock (_gate)
+            {
+                var job = _jobs.FirstOrDefault(j => j.Job.Id == jobId);
+                if (job == null) return;
+                if (job.CompletedRecordKeys == null) job.CompletedRecordKeys = new List<string>();
+                if (!job.CompletedRecordKeys.Contains(recordKey)) job.CompletedRecordKeys.Add(recordKey);
+                job.UpdatedAtUtc = nowUtc;
+                Save();
+            }
+        }
+
         public bool RemoveCompleted(Guid jobId)
         {
             lock (_gate)

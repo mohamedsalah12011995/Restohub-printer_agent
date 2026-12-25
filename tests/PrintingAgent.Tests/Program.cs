@@ -89,6 +89,17 @@ internal static class Program
             "{\"jobId\":\"" + Guid.NewGuid() + "\",\"orderId\":7,\"version\":1}");
         Check(wakeup.OrderId == 7 && wakeup.Version == 1, "PrintJobWakeup payload parses");
         await CheckUnauthorizedPreservesQueueAsync();
+        var progressDir = Path.Combine(Path.GetTempPath(), "restohub-progress-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(progressDir);
+        var progressPath = Path.Combine(progressDir, "q.json");
+        var progressQueue = new DurablePrintQueue(progressPath);
+        var progressJob = NewJob(100); progressQueue.UpsertClaimed(progressJob, DateTime.UtcNow);
+        progressQueue.MarkRecordCompleted(progressJob.Id, "3|default", DateTime.UtcNow);
+        var progressRecovered = new DurablePrintQueue(progressPath);
+        Check(progressRecovered.IsRecordCompleted(progressJob.Id, "3|default") &&
+              !progressRecovered.IsRecordCompleted(progressJob.Id, "4|category"),
+            "partial multi-record progress survives restart and prevents reprinting completed record");
+        Directory.Delete(progressDir, true);
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
