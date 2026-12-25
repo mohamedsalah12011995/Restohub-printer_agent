@@ -81,6 +81,13 @@ Response `200`:
   Renew/ACK **must not change `printAttemptId`**; the response attempt, if
   present, must equal the claimed attempt. The agent logs a contract
   violation and keeps the claimed attempt if a server changes it.
+  In compatibility mode (`RequirePaperStartedAck=false`, null-attempt claim)
+  the agent **omits `printAttemptId` entirely** from ACK and renew request
+  bodies; it never sends `"printAttemptId": null`. The backend must accept
+  the absent property for a compat/null-attempt claim (DTO property must be
+  nullable/optional) and must reject an absent attempt for a strict claim
+  that was issued a `printAttemptId`. In strict mode the agent always sends
+  the Guid.
   Stale lease/attempt = **409**, no mutation.
 - **Max attempts: 5** automatic attempts. `Failed` (no byte written) uses
   backoff **5s, 15s, 30s, 60s**, then the job becomes `DeadLetter`.
@@ -163,7 +170,14 @@ printer byte**) → `Spooled` → `Printed`. Terminal/operator stages:
   `Failed` with `paperStarted=true`; it must not schedule automatic retry.
 - Once `PaperStarted`/`Spooled` is accepted, lease expiry alone must not
   make the job claimable. It becomes `Ambiguous` requiring operator action.
-- `Returned` is an explicit audited operator decision. Response:
+- `Returned` is an explicit audited operator decision. Its
+  `paperStarted` field means **paper bytes may have been written**
+  (`paperBytesWritten`), not merely that the local marker exists:
+  marker-only/zero-byte returns send `paperStarted=false` and may be
+  reissued normally; `paperStarted=true` means the operator explicitly
+  confirmed duplicate risk after checking the printer/paper, and the server
+  must audit that fact rather than treating it as an ordinary safe return.
+  Response:
   `200 { "id": "11111111-1111-1111-1111-111111111111", "status": "Returned", "serverTimeUtc": … }`. The job
   keeps the **same job `id`** when reissued; reissue assigns a new
   `printAttemptId`, new lease, and an audit record (operator, note, prior
@@ -301,3 +315,7 @@ before local MarkSent can still duplicate.
     across repeat sends to the same recipient, but does not suppress the
     same job/attempt sent to a different recipient.
 20. Renew/ACK responses never change `printAttemptId` for a claimed attempt.
+21. Compat ACK/renew with `printAttemptId` **absent** (never JSON null)
+    succeeds for a null-attempt claim; absent attempt on a strict claim is
+    rejected. Returned `paperStarted=false` (marker-only) reissues normally;
+    `paperStarted=true` is audited as duplicate-risk-confirmed.

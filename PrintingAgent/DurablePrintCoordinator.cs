@@ -158,7 +158,8 @@ namespace PrintingAgent
             // Server contract: Returned is an explicit operator decision that
             // paper did not exit / may be reissued as a new print attempt.
             await _api.AckAsync(jobId, _queue.LeaseToken(local), "Returned",
-                "Operator returned ambiguous job: " + note, ct, local.Job.PrintAttemptId, true)
+                "Operator returned ambiguous job: " + note, ct, local.Job.PrintAttemptId,
+                local.PaperBytesWritten)
                 .ConfigureAwait(false);
             return _queue.RecordOperatorResolution(jobId,
                 "ReturnedToServerBy:" + operatorName, note,
