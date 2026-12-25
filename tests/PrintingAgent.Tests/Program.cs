@@ -240,7 +240,7 @@ internal static class Program
             if (NextJob != null) { jobs.Add(NextJob); NextJob = null; }
             return Task.FromResult(new ClaimPrintJobsResponse { Jobs = jobs });
         }
-        public Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage, string error, CancellationToken ct)
+        public Task<DurablePrintJob> AckAsync(Guid jobId, string leaseToken, string stage, string error, CancellationToken ct, Guid? printAttemptId = null, bool paperStarted = false)
         {
             Stages.Add(stage);
             if (stage == "Received" && ConflictOnReceived)
@@ -294,6 +294,23 @@ internal static class Program
         Check(offlineQueue.Snapshot().Single().State == LocalPrintStates.Failed &&
               offlineApi.Stages.Contains("Failed"),
             "offline printer sends Failed ACK for backend backoff/dead-letter");
+        var partialApi = new FakeApi { NextJob = NewJob(4) };
+        var partialQueue = new DurablePrintQueue(Path.Combine(dir, "q4.json"));
+        var partialCoordinator = new DurablePrintCoordinator(partialQueue, partialApi,
+            (job, context) =>
+            {
+                context.MarkPaperStarted();
+                return Task.FromResult(DurableExecutionResult.Failed("socket failed after page one"));
+            });
+        await partialCoordinator.ReconcileAsync(CancellationToken.None);
+        var partial = partialQueue.Snapshot().Single();
+        Check(partial.State == LocalPrintStates.Ambiguous && partial.PaperStarted &&
+              !partialApi.Stages.Contains("Failed"),
+            "partial page after first byte becomes Ambiguous without Failed ACK/retry");
+        var partialRecovered = new DurablePrintQueue(Path.Combine(dir, "q4.json"));
+        Check(partialRecovered.Snapshot().Single().State == LocalPrintStates.Ambiguous &&
+              partialRecovered.Due(DateTime.UtcNow).Count == 0,
+            "paper-started marker survives restart as Ambiguous");
         Directory.Delete(dir, true);
     }
 
@@ -301,7 +318,7 @@ internal static class Program
     {
         public Task<ClaimPrintJobsResponse> ClaimAsync(int maxJobs, CancellationToken ct) =>
             throw new DurablePrintApiException(HttpStatusCode.Unauthorized, "device revoked");
-        public Task<DurablePrintJob> AckAsync(Guid id, string lease, string stage, string error, CancellationToken ct) =>
+        public Task<DurablePrintJob> AckAsync(Guid id, string lease, string stage, string error, CancellationToken ct, Guid? printAttemptId = null, bool paperStarted = false) =>
             throw new DurablePrintApiException(HttpStatusCode.Unauthorized, "device revoked");
         public Task<PrintHeartbeatResponse> HeartbeatAsync(object statuses, CancellationToken ct) =>
             throw new DurablePrintApiException(HttpStatusCode.Unauthorized, "device revoked");

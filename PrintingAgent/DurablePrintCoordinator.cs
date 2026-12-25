@@ -4,7 +4,7 @@ using System.Threading.Tasks;
 
 namespace PrintingAgent
 {
-    public enum DurablePrintOutcome { Printed, Failed }
+    public enum DurablePrintOutcome { Printed, Failed, Ambiguous }
 
     public class DurableExecutionResult
     {
@@ -15,6 +15,14 @@ namespace PrintingAgent
             new DurableExecutionResult { Outcome = DurablePrintOutcome.Printed, WhatsAppPending = whatsAppPending };
         public static DurableExecutionResult Failed(string error) =>
             new DurableExecutionResult { Outcome = DurablePrintOutcome.Failed, Error = error };
+        public static DurableExecutionResult Ambiguous(string error) =>
+            new DurableExecutionResult { Outcome = DurablePrintOutcome.Ambiguous, Error = error };
+    }
+
+    public class DurableExecutionContext
+    {
+        public Action MarkPaperStarted { get; set; }
+        public CancellationToken CancellationToken { get; set; }
     }
 
     /// <summary>
@@ -27,13 +35,13 @@ namespace PrintingAgent
     {
         private readonly DurablePrintQueue _queue;
         private readonly IDurablePrintApi _api;
-        private readonly Func<LocalPrintJob, CancellationToken, Task<DurableExecutionResult>> _execute;
+        private readonly Func<LocalPrintJob, DurableExecutionContext, Task<DurableExecutionResult>> _execute;
         private readonly Func<LocalPrintJob, CancellationToken, Task<bool>> _sendWhatsApp;
         private readonly Action<string, string> _log;
         private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
 
         public DurablePrintCoordinator(DurablePrintQueue queue, IDurablePrintApi api,
-            Func<LocalPrintJob, CancellationToken, Task<DurableExecutionResult>> execute,
+            Func<LocalPrintJob, DurableExecutionContext, Task<DurableExecutionResult>> execute,
             Func<LocalPrintJob, CancellationToken, Task<bool>> sendWhatsApp = null,
             Action<string, string> log = null)
         {
@@ -85,7 +93,7 @@ namespace PrintingAgent
             var lease = _queue.LeaseToken(local);
             try
             {
-                await _api.AckAsync(local.Job.Id, lease, "Received", null, ct).ConfigureAwait(false);
+                await _api.AckAsync(local.Job.Id, lease, "Received", null, ct, local.Job.PrintAttemptId, local.PaperStarted).ConfigureAwait(false);
             }
             catch (DurablePrintApiException ex) when (ex.IsConflict)
             {
@@ -97,7 +105,7 @@ namespace PrintingAgent
 
             DurableExecutionResult result;
             _queue.Transition(local.Job.Id, LocalPrintStates.Printing, DateTime.UtcNow);
-            try { await _api.AckAsync(local.Job.Id, lease, "Printing", null, ct).ConfigureAwait(false); }
+            try { await _api.AckAsync(local.Job.Id, lease, "Printing", null, ct, local.Job.PrintAttemptId, local.PaperStarted).ConfigureAwait(false); }
             catch (DurablePrintApiException ex) when (ex.IsConflict)
             {
                 _queue.Transition(local.Job.Id, LocalPrintStates.Superseded, DateTime.UtcNow,
@@ -106,15 +114,42 @@ namespace PrintingAgent
             }
             catch (Exception ex) { _log("DurablePrint", "Printing ACK failed: " + ex.Message); }
 
-            try { result = await _execute(local, ct).ConfigureAwait(false); }
-            catch (Exception ex) { result = DurableExecutionResult.Failed(ex.Message); }
+            var context = new DurableExecutionContext
+            {
+                CancellationToken = ct,
+                MarkPaperStarted = () =>
+                {
+                    _queue.MarkPaperStarted(local.Job.Id, DateTime.UtcNow);
+                    local.PaperStarted = true;
+                    local.PaperStartedAtUtc = DateTime.UtcNow;
+                }
+            };
+            try { result = await _execute(local, context).ConfigureAwait(false); }
+            catch (Exception ex)
+            {
+                result = local.PaperStarted
+                    ? DurableExecutionResult.Ambiguous(ex.Message)
+                    : DurableExecutionResult.Failed(ex.Message);
+            }
+
+            if (result.Outcome == DurablePrintOutcome.Ambiguous || local.PaperStarted &&
+                result.Outcome == DurablePrintOutcome.Failed)
+            {
+                // Failed is reserved for "no byte was written". Once paper
+                // may have started, a Failed ACK would make the server retry
+                // and print page one again, so hold for operator resolution.
+                _queue.Transition(local.Job.Id, LocalPrintStates.Ambiguous, DateTime.UtcNow,
+                    result.Error ?? "Paper may have started; operator reconciliation required.");
+                _log("DurablePrint", "Ambiguous after paper started for job " + local.Job.Id);
+                return;
+            }
 
             if (result.Outcome != DurablePrintOutcome.Printed)
             {
                 try
                 {
                     var failed = await _api.AckAsync(local.Job.Id, lease, "Failed",
-                        result.Error ?? "Printer failed", ct).ConfigureAwait(false);
+                        result.Error ?? "Printer failed", ct, local.Job.PrintAttemptId, false).ConfigureAwait(false);
                     var dead = string.Equals(failed?.Status, "DeadLetter", StringComparison.OrdinalIgnoreCase);
                     _queue.Transition(local.Job.Id,
                         dead ? LocalPrintStates.DeadLetter : LocalPrintStates.Failed,
@@ -130,7 +165,7 @@ namespace PrintingAgent
             }
 
             // Socket/spool acceptance is recorded before terminal Printed.
-            try { await _api.AckAsync(local.Job.Id, lease, "Spooled", null, ct).ConfigureAwait(false); }
+            try { await _api.AckAsync(local.Job.Id, lease, "Spooled", null, ct, local.Job.PrintAttemptId, true).ConfigureAwait(false); }
             catch (Exception ex) { _log("DurablePrint", "Spooled ACK failed: " + ex.Message); }
             _queue.Transition(local.Job.Id, LocalPrintStates.PrintedPendingAck, DateTime.UtcNow,
                 whatsAppPending: result.WhatsAppPending);
@@ -143,7 +178,7 @@ namespace PrintingAgent
         {
             try
             {
-                await _api.AckAsync(local.Job.Id, _queue.LeaseToken(local), "Printed", null, ct)
+                await _api.AckAsync(local.Job.Id, _queue.LeaseToken(local), "Printed", null, ct, local.Job.PrintAttemptId, true)
                     .ConfigureAwait(false);
             }
             catch (DurablePrintApiException ex) when (ex.IsConflict)
