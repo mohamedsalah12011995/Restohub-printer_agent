@@ -263,9 +263,10 @@ namespace PrintingAgent
                     usernameLb.Text = auth.UserName;
                 });
                 if (auth.IsAuth) recovered = true;
-                var repair = MessageBox.Show(this,
+                var repair = DialogResult.No;
+                this.Invoke(() => repair = MessageBox.Show(this,
                     "Re-pair this print device now? The local queue will be preserved.",
-                    "Device recovery", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                    "Device recovery", MessageBoxButtons.YesNo, MessageBoxIcon.Question));
                 if (repair == DialogResult.Yes && await PairDeviceAsync()) recovered = true;
                 if (recovered)
                 {
