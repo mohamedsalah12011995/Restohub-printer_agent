@@ -363,6 +363,12 @@ namespace PrintingAgent
             File.WriteAllBytes($"order_{Guid.NewGuid()}.pdf", pdf);
         }
 
+        private static string ResolveReportPath(string fileName)
+        {
+            var packaged = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "RDLC", fileName);
+            return File.Exists(packaged) ? packaged : fileName;
+        }
+
         private static string GetReportSize(PrintRecord job)
         {
             var pageHieght = job.Printer.IsDefault == true ? 6 : 3;
@@ -385,15 +391,15 @@ namespace PrintingAgent
             if (job.Printer.IsDefault == true)
             {
                 if (job.PrintData.OrderType == "DineIn")
-                    report.ReportPath = "DineInReceipt.rdlc";
+                    report.ReportPath = ResolveReportPath("DineInReceipt.rdlc");
                 else if (job.PrintData.OrderType == "DriveThru")
-                    report.ReportPath = "DriveThruReceipt.rdlc";
+                    report.ReportPath = ResolveReportPath("DriveThruReceipt.rdlc");
                 else
-                    report.ReportPath = "OrderReceipt.rdlc";
+                    report.ReportPath = ResolveReportPath("OrderReceipt.rdlc");
             }
             else
             {
-                report.ReportPath = "SubOrderReceipt.rdlc";
+                report.ReportPath = ResolveReportPath("SubOrderReceipt.rdlc");
             }
 
             report.SetParameters(
@@ -595,11 +601,13 @@ namespace PrintingAgent
             try
             {
 
-                string[] file = Directory.GetFiles(@"" + $"{Environment.CurrentDirectory}/", "AppSettings.json", SearchOption.TopDirectoryOnly);
+                var packagedPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "AppSettings.json");
+                var legacyPath = Path.Combine(Environment.CurrentDirectory, "AppSettings.json");
+                var settingsPath = File.Exists(packagedPath) ? packagedPath : legacyPath;
 
-                if (file.Length > 0)
+                if (File.Exists(settingsPath))
                 {
-                    Setting = JsonConvert.DeserializeObject<Setting>(File.ReadAllText(file[0]));
+                    Setting = JsonConvert.DeserializeObject<Setting>(File.ReadAllText(settingsPath));
                 }
                 else
                 {
