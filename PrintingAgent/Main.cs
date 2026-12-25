@@ -62,10 +62,10 @@ namespace PrintingAgent
         public bool connected = false;
 
 
-        public static List<LogEx> logs = new List<LogEx>();
-        public static List<FailedPrint> FailedPrints = new List<FailedPrint>();
+        public static readonly ConcurrentLogStore<LogEx> logs = new ConcurrentLogStore<LogEx>();
+        public static readonly ConcurrentLogStore<FailedPrint> FailedPrints = new ConcurrentLogStore<FailedPrint>();
 
-        public static List<LogEx> status = new List<LogEx>();
+        public static readonly ConcurrentLogStore<LogEx> status = new ConcurrentLogStore<LogEx>();
 
 
         #region signalr
@@ -75,7 +75,8 @@ namespace PrintingAgent
         private DurablePrintClient _durableClient;
         private DurablePrintCoordinator _durableCoordinator;
         private StoredPrintDevice _printDevice;
-        private readonly Dictionary<string, byte[]> _logoCache = new Dictionary<string, byte[]>();
+        private readonly LogoCache _logoCache = new LogoCache();
+        private readonly SingleFlightGate _initGate = new SingleFlightGate();
         private readonly PrinterStatusStore _printerStatuses = new PrinterStatusStore();
         private readonly ServerClock _serverClock = new ServerClock();
         private NotifyIcon _trayIcon;
@@ -87,6 +88,11 @@ namespace PrintingAgent
 
         public async Task InitSignalR()
         {
+            if (!_initGate.TryEnter())
+            {
+                logs.Add(new LogEx("SignalR", "InitSignalR already running; duplicate start ignored.", DateTime.Now));
+                return;
+            }
             try
             {
                 if (string.IsNullOrWhiteSpace(auth.Token))
@@ -163,8 +169,10 @@ namespace PrintingAgent
                 {
                     // Legacy workers/PrintTest have no lease or ACK and must
                     // never run beside durable claim printing.
-                    await Task.WhenAll(DurablePollLoopAsync(_cts.Token),
-                        DurableHeartbeatLoopAsync(_cts.Token));
+                    await LoopSupervisor.RunAsync(new Func<CancellationToken, Task>[]
+                    {
+                        DurablePollLoopAsync, DurableHeartbeatLoopAsync
+                    }, _cts.Token);
                 }
                 else
                 {
@@ -187,7 +195,7 @@ namespace PrintingAgent
                 ChangeLabelInfo(statusLb, message);
                 MessageBox.Show(message);
             }
-
+            finally { _initGate.Exit(); }
         }
 
         private static readonly PrintDedupe _printDedupe = new PrintDedupe(TimeSpan.FromSeconds(5));
@@ -261,6 +269,8 @@ namespace PrintingAgent
 
         private async Task<bool> PairDeviceAsync()
         {
+            try
+            {
             string code = null;
             this.Invoke(() =>
             {
@@ -274,6 +284,14 @@ namespace PrintingAgent
             _printDevice = DeviceCredentialStore.Load();
             logs.Add(new LogEx("Pairing", "Print device paired for branch " + paired.BranchId, DateTime.Now));
             return true;
+            }
+            catch (Exception ex)
+            {
+                logs.Add(new LogEx("Pairing", ex.Message, DateTime.Now));
+                AgentLog.Write("Pairing", ex.Message);
+                this.Invoke(() => ChangeLabelInfo(statusLb, "Pairing failed: " + ex.Message));
+                return false;
+            }
         }
 
         private async Task<TimeSpan> HandleUnauthorizedAsync(string context, bool manual = false)
@@ -462,13 +480,11 @@ namespace PrintingAgent
             var url = record.PrintData.LogoUrl;
             if (string.IsNullOrWhiteSpace(url)) return null;
             var key = (job?.CompanyId ?? 0) + "|" + (job?.BranchId ?? record.Printer.BranchId ?? 0) + "|" + url;
-            if (_logoCache.TryGetValue(key, out var cached)) return cached;
-            using (var http = new HttpClient())
+            return await _logoCache.GetOrAddAsync(key, async () =>
             {
-                var bytes = await http.GetByteArrayAsync(url);
-                _logoCache[key] = bytes;
-                return bytes;
-            }
+                using (var http = new HttpClient())
+                    return await http.GetByteArrayAsync(url);
+            });
         }
 
         private async Task<bool> RegisterAsync(string context)
@@ -908,16 +924,18 @@ namespace PrintingAgent
         // [Obsolete]
         private async void BtnStart_Click(object sender, EventArgs e)
         {
-            btnStart.Enabled = false;
-            btnPause.Enabled = true;
-
-            connected = false;
-            await InitSignalR();
-            if (!connected)
+            await SafeAsync.RunAsync(async () =>
             {
-                btnStart.Enabled = true;
-                btnPause.Enabled = false;
-            }
+                btnStart.Enabled = false;
+                btnPause.Enabled = true;
+                connected = false;
+                await InitSignalR();
+                if (!connected)
+                {
+                    btnStart.Enabled = true;
+                    btnPause.Enabled = false;
+                }
+            }, ex => logs.Add(new LogEx("Start", ex.Message, DateTime.Now)));
         }
 
 
@@ -999,8 +1017,8 @@ namespace PrintingAgent
                 };
                 var menu = new ContextMenuStrip();
                 menu.Items.Add("Show", null, (s, e) => { Show(); WindowState = FormWindowState.Normal; Activate(); });
-                menu.Items.Add("Print queue", null, async (s, e) => await ShowDurableQueueAsync());
-                menu.Items.Add("Re-login / re-pair", null, async (s, e) => await HandleUnauthorizedAsync("Manual", manual: true));
+                menu.Items.Add("Print queue", null, async (s, e) => await SafeAsync.RunAsync(ShowDurableQueueAsync, ex => logs.Add(new LogEx("PrintQueue", ex.Message, DateTime.Now))));
+                menu.Items.Add("Re-login / re-pair", null, async (s, e) => await SafeAsync.RunAsync(() => HandleUnauthorizedAsync("Manual", manual: true), ex => logs.Add(new LogEx("AuthRecovery", ex.Message, DateTime.Now))));
                 menu.Items.Add("Exit", null, (s, e) => { _trayIcon.Visible = false; Application.Exit(); });
                 _trayIcon.ContextMenuStrip = menu;
                 _trayIcon.DoubleClick += (s, e) => { Show(); WindowState = FormWindowState.Normal; Activate(); };
@@ -1050,6 +1068,8 @@ namespace PrintingAgent
 
         private async void btnStop_Click(object sender, EventArgs e)
         {
+            await SafeAsync.RunAsync(async () =>
+            {
             StopPrinting = true;
             btnStart.Enabled = true;
             btnStart.Enabled = true;
@@ -1060,6 +1080,7 @@ namespace PrintingAgent
             // Connection.StopAsync();
 
             await Stop();
+            }, ex => logs.Add(new LogEx("Stop", ex.Message, DateTime.Now)));
         }
 
         private void btnContinue_Click(object sender, EventArgs e)
@@ -1080,7 +1101,8 @@ namespace PrintingAgent
         {
             if (Setting.DurableJobsEnabled)
             {
-                await ShowDurableQueueAsync();
+                await SafeAsync.RunAsync(ShowDurableQueueAsync,
+                    ex => logs.Add(new LogEx("PrintQueue", ex.Message, DateTime.Now)));
                 return;
             }
             PrintTest printTest = new PrintTest();
@@ -1089,9 +1111,19 @@ namespace PrintingAgent
 
         private async Task ShowDurableQueueAsync()
         {
-            if (_durableCoordinator == null) await InitDurableAsync();
-            using (var form = new DurableQueueForm(_durableQueue, _durableCoordinator))
-                form.ShowDialog(this);
+            try
+            {
+                if (_durableCoordinator == null) await InitDurableAsync();
+                using (var form = new DurableQueueForm(_durableQueue, _durableCoordinator))
+                    form.ShowDialog(this);
+            }
+            catch (Exception ex)
+            {
+                logs.Add(new LogEx("PrintQueue", ex.Message, DateTime.Now));
+                AgentLog.Write("PrintQueue", ex.Message);
+                ChangeLabelInfo(statusLb, "Print queue failed: " + ex.Message);
+                MessageBox.Show(this, ex.Message, "Print queue");
+            }
         }
     }
 }

@@ -219,4 +219,87 @@ namespace PrintingAgent
             });
         }
     }
+
+    /// <summary>Bounded thread-safe in-memory log/status store.</summary>
+    public class ConcurrentLogStore<T>
+    {
+        private readonly object _gate = new object();
+        private readonly List<T> _items = new List<T>();
+        private readonly int _capacity;
+        public ConcurrentLogStore(int capacity = 1000) { _capacity = Math.Max(1, capacity); }
+        public int Count { get { lock (_gate) return _items.Count; } }
+        public void Add(T item)
+        {
+            lock (_gate)
+            {
+                _items.Add(item);
+                if (_items.Count > _capacity)
+                    _items.RemoveRange(0, _items.Count - _capacity);
+            }
+        }
+        public List<T> Snapshot() { lock (_gate) return new List<T>(_items); }
+        public bool Remove(T item) { lock (_gate) return _items.Remove(item); }
+    }
+
+    /// <summary>Concurrent logo cache; one loader per key, faults evicted.</summary>
+    public class LogoCache
+    {
+        private readonly ConcurrentDictionary<string, Lazy<Task<byte[]>>> _cache =
+            new ConcurrentDictionary<string, Lazy<Task<byte[]>>>();
+        public int Count => _cache.Count;
+        public async Task<byte[]> GetOrAddAsync(string key, Func<Task<byte[]>> loader)
+        {
+            var lazy = _cache.GetOrAdd(key, _ =>
+                new Lazy<Task<byte[]>>(loader, LazyThreadSafetyMode.ExecutionAndPublication));
+            try { return await lazy.Value.ConfigureAwait(false); }
+            catch
+            {
+                ((IDictionary<string, Lazy<Task<byte[]>>>)_cache)
+                    .Remove(new KeyValuePair<string, Lazy<Task<byte[]>>>(key, lazy));
+                throw;
+            }
+        }
+    }
+
+    /// <summary>Idempotent initialization gate (second caller is a no-op).</summary>
+    public class SingleFlightGate
+    {
+        private int _running;
+        public bool IsRunning => Volatile.Read(ref _running) == 1;
+        public bool TryEnter() => Interlocked.Exchange(ref _running, 1) == 0;
+        public void Exit() => Interlocked.Exchange(ref _running, 0);
+    }
+
+    /// <summary>
+    /// Supervises long-running loops: first fault/completion cancels the
+    /// others instead of Task.WhenAll hanging forever on the survivor.
+    /// </summary>
+    public static class LoopSupervisor
+    {
+        public static async Task RunAsync(
+            IEnumerable<Func<CancellationToken, Task>> loops, CancellationToken ct)
+        {
+            using (var linked = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                var tasks = loops.Select(loop => Task.Run(() => loop(linked.Token))).ToList();
+                var first = await Task.WhenAny(tasks).ConfigureAwait(false);
+                if (!ct.IsCancellationRequested) linked.Cancel();
+                try { await Task.WhenAll(tasks).ConfigureAwait(false); }
+                catch { if (!ct.IsCancellationRequested) throw; }
+                if (!ct.IsCancellationRequested && first.Status == TaskStatus.RanToCompletion)
+                    throw new InvalidOperationException("A supervised loop completed unexpectedly.");
+            }
+        }
+    }
+
+    /// <summary>async-void UI boundary: log instead of crashing the agent.</summary>
+    public static class SafeAsync
+    {
+        public static async Task<bool> RunAsync(Func<Task> action, Action<Exception> log)
+        {
+            try { await action().ConfigureAwait(false); return true; }
+            catch (OperationCanceledException) { return false; }
+            catch (Exception ex) { log?.Invoke(ex); return false; }
+        }
+    }
 }

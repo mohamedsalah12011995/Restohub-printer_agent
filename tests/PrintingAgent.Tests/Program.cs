@@ -123,6 +123,7 @@ internal static class Program
         CheckRetentionAndLightweightAmbiguousSignal();
         await CheckLeaseTokenRotationAsync();
         await CheckWhatsAppIdempotencyAndConnectTimeoutAsync();
+        await CheckThreadSafeStoresAndLoopSupervisorAsync();
         await Task.CompletedTask;
         Console.WriteLine($"PASS {_passed} checks");
         return 0;
@@ -1018,6 +1019,64 @@ internal static class Program
               DateTime.UtcNow - started < TimeSpan.FromSeconds(3),
             "3.4 offline printer connect fails on short connect timeout, not write timeout");
         Directory.Delete(dir, true);
+    }
+
+
+    private static async Task CheckThreadSafeStoresAndLoopSupervisorAsync()
+    {
+        var logs = new ConcurrentLogStore<string>(100);
+        await Task.WhenAll(Enumerable.Range(0, 1000).Select(i => Task.Run(() =>
+        {
+            logs.Add("log-" + i);
+            var snapshot = logs.Snapshot();
+            if (snapshot.Count > 100) throw new InvalidOperationException("log store unbounded");
+        })));
+        Check(logs.Count == 100 && logs.Snapshot().Count == 100,
+            "N3 logs/status store is concurrent-safe and bounded");
+
+        var logoCache = new LogoCache();
+        var loads = 0;
+        var logos = await Task.WhenAll(Enumerable.Range(0, 50).Select(_ =>
+            logoCache.GetOrAddAsync("company|branch|url", async () =>
+            {
+                Interlocked.Increment(ref loads);
+                await Task.Delay(20);
+                return new byte[] { 1, 2, 3 };
+            })));
+        Check(loads == 1 && logos.All(x => x.Length == 3),
+            "N3 logo cache is concurrent-safe with one loader per key");
+
+        var gate = new SingleFlightGate();
+        Check(gate.TryEnter() && !gate.TryEnter() && gate.IsRunning,
+            "N11 duplicate InitSignalR start is ignored while running");
+        gate.Exit();
+        Check(gate.TryEnter(), "N11 InitSignalR gate releases after loop failure/stop");
+        gate.Exit();
+
+        var otherCancelled = false;
+        var supervisorThrew = false;
+        try
+        {
+            await LoopSupervisor.RunAsync(new Func<CancellationToken, Task>[]
+            {
+                async ct => { await Task.Delay(30, ct); throw new InvalidOperationException("poll died"); },
+                async ct =>
+                {
+                    try { await Task.Delay(Timeout.Infinite, ct); }
+                    catch (OperationCanceledException) { otherCancelled = true; throw; }
+                }
+            }, CancellationToken.None);
+        }
+        catch (InvalidOperationException) { supervisorThrew = true; }
+        Check(supervisorThrew && otherCancelled,
+            "N11 one loop fault cancels survivor instead of Task.WhenAll hanging");
+
+        Exception logged = null;
+        var safe = await SafeAsync.RunAsync(
+            () => { throw new InvalidOperationException("pair failed"); },
+            ex => logged = ex);
+        Check(!safe && logged != null,
+            "N10 async-void UI chain failures are logged, not unhandled crashes");
     }
 
     private sealed class TestHub : Hub

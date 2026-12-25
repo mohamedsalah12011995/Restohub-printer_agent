@@ -22,7 +22,7 @@ namespace PrintingAgent
             try
             {
                 AddActionButton();
-                foreach (LogEx lex in Main.logs)
+                foreach (LogEx lex in Main.logs.Snapshot())
                 {
                     dataGridView1.Rows.Add(lex.function, lex.message, lex.time);
                 }
@@ -30,7 +30,7 @@ namespace PrintingAgent
 
             //    Main.FailedPrints.Add(new FailedPrint(1253, "test", DateTime.Now));
 
-                foreach (FailedPrint lex in Main.FailedPrints)
+                foreach (FailedPrint lex in Main.FailedPrints.Snapshot())
                 {
                     poisonDataGridView1.Rows.Add(lex.orderId, lex.message, lex.time);
                 }
@@ -68,15 +68,20 @@ namespace PrintingAgent
 
             if (poisonDataGridView1.Columns[e.ColumnIndex].Name == "Action")
             {
+              await SafeAsync.RunAsync(async () =>
+              {
               //  var orderId =  poisonDataGridView1.Rows[e.RowIndex].Cells[0].Value;
 
               //  var orderId = poisonDataGridView1.Rows[e.RowIndex].Cells["OrderId"].Value;
 
                // var orderId = Main.FailedPrints[e.RowIndex].orderId;
                // MessageBox.Show($"Clicked Order {orderId}");
-                await Main._printChannel.Writer.WriteAsync((Main.FailedPrints[e.RowIndex].orderId, 1));
-                Main.FailedPrints.RemoveAt(e.RowIndex);
+                var failed = Main.FailedPrints.Snapshot();
+                if (e.RowIndex >= failed.Count) return;
+                await Main._printChannel.Writer.WriteAsync((failed[e.RowIndex].orderId, 1));
+                Main.FailedPrints.Remove(failed[e.RowIndex]);
                 poisonDataGridView1.Rows.RemoveAt(e.RowIndex);
+              }, ex => Main.logs.Add(new LogEx("RePrint", ex.Message, DateTime.Now)));
 
                 // your action here
                 // Open form
