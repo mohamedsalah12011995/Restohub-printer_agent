@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -20,6 +21,8 @@ namespace PrintingAgent
             CancellationToken ct, Action beforeFirstWrite,
             Func<Stream, byte[], CancellationToken, Task> writeOverride = null)
         {
+            if (pages == null || pages.Count == 0 || pages.All(p => p == null || p.Length == 0))
+                return NetworkPrintOutcome.FailedBeforePaper;
             var paperStarted = false;
             try
             {
@@ -35,11 +38,6 @@ namespace PrintingAgent
                     if (i < pages.Count - 1)
                         await WriteBoundedAsync(stream, new byte[] { 0x0A, 0x0A }, timeout, ct, writeOverride)
                             .ConfigureAwait(false);
-                }
-                if (!paperStarted)
-                {
-                    beforeFirstWrite?.Invoke();
-                    paperStarted = true;
                 }
                 await WriteBoundedAsync(stream, new byte[] { 0x1D, 0x56, 0x00 }, timeout, ct, writeOverride)
                     .ConfigureAwait(false);

@@ -354,10 +354,13 @@ namespace PrintingAgent
             if (records.Count == 0)
                 return DurableExecutionResult.Failed("No print record matches job printer " + local.Job.PrinterId);
             var whatsAppPending = false;
-            foreach (var record in records)
+            for (var recordIndex = 0; recordIndex < records.Count; recordIndex++)
             {
-                var recordKey = (record.Printer.Id?.ToString() ?? record.Printer.IPAddress) + "|" +
-                                (record.Printer.IsDefault == true ? "default" : "category");
+                var record = records[recordIndex];
+                var recordKey = DurableRecordKey.For(local, recordIndex,
+                    record.Printer.Id?.ToString() ?? record.Printer.IPAddress,
+                    record.Printer.IsDefault == true, local.Job.OrderId,
+                    record.PrintData.OrderItems?.Select(x => x.Id));
                 if (_durableQueue.IsRecordCompleted(local.Job.Id, recordKey))
                 {
                     if (record.Printer.IsDefault == true && !string.IsNullOrEmpty(record.PrintData.CustomerPhone))
