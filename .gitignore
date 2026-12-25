@@ -3,3 +3,11 @@
 ################################################################################
 
 /.vs
+
+# Local credentials and build output must never be committed again.
+AppAuth.json
+**/AppAuth.json
+**/bin/
+**/obj/
+*.user
+.vs/

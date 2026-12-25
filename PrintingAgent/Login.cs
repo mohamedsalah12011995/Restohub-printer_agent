@@ -70,16 +70,10 @@ namespace PrintingAgent
                 Main.auth = new Auth(
                     BranchPrintingCodeTxt.Text,
                     usernameTxt.Text,
-                    passTxt.Text,token,
+                    string.Empty,
+                    token,
                     true);
-
-                var path = Path.Combine(Environment.CurrentDirectory, "AppAuth.json");
-
-                using StreamWriter sw = new StreamWriter(path);
-                using JsonWriter writer = new JsonTextWriter(sw);
-
-                JsonSerializer serializer = new JsonSerializer();
-                serializer.Serialize(writer, Main.auth);
+                AuthStore.Save(Main.auth);
             }
             catch (Exception ex)
             {
@@ -92,7 +86,7 @@ namespace PrintingAgent
             GetAuthSavedSettings();
             BranchPrintingCodeTxt.Text = Main.auth.BranchPrintingCode;
             usernameTxt.Text = Main.auth.UserName;
-            passTxt.Text = Main.auth.Password;
+            passTxt.Text = string.Empty;
 
 
         }
@@ -101,20 +95,12 @@ namespace PrintingAgent
         {
             try
             {
-
-                string[] file = Directory.GetFiles(@"" + $"{Environment.CurrentDirectory}/", "AppAuth.json", SearchOption.TopDirectoryOnly);
-
-                if (file.Length > 0)
-                {
-                    Main.auth = JsonConvert.DeserializeObject<Auth>(File.ReadAllText(file[0]));
-                    Main.auth.IsAuth = false;
-                   // Main.auth.Password = "";
-                }
+                Main.auth = AuthStore.Load();
             }
             catch (Exception ex)
             {
+                Main.auth = new Auth();
                 MessageBox.Show(ex.Message);
-
             }
         }
 
