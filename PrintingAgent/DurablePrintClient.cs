@@ -89,6 +89,12 @@ namespace PrintingAgent
         {
             var device = _device?.Invoke();
             var body = JObject.FromObject(extra ?? new { });
+            // Compatibility mode: omit printAttemptId entirely instead of
+            // sending JSON null. A backend DTO with non-nullable Guid would
+            // otherwise 400 every ACK/renew and silently stop printing.
+            if (body["printAttemptId"] != null &&
+                body["printAttemptId"].Type == JTokenType.Null)
+                body.Remove("printAttemptId");
             body["agentCode"] = _agentCode?.Invoke();
             if (device != null && device.DeviceId != Guid.Empty &&
                 !string.IsNullOrEmpty(device.DeviceCredential))

@@ -250,6 +250,16 @@ internal static class Program
             CancellationToken.None, attempt, true);
         Check(handler.LastBody.Contains(attempt.ToString()) && handler.LastBody.Contains("\"paperStarted\":true"),
             "ACK contract carries printAttemptId and paperStarted");
+        await client.AckAsync(Guid.NewGuid(), "lease-1", "Received", null,
+            CancellationToken.None, null, false);
+        Check(!handler.LastBody.Contains("printAttemptId"),
+            "compat ACK omits printAttemptId instead of sending JSON null");
+        await client.RenewLeaseAsync(Guid.NewGuid(), "lease-1", null, CancellationToken.None);
+        Check(!handler.LastBody.Contains("printAttemptId"),
+            "compat lease renew omits printAttemptId instead of sending JSON null");
+        await client.RenewLeaseAsync(Guid.NewGuid(), "lease-1", attempt, CancellationToken.None);
+        Check(handler.LastBody.Contains(attempt.ToString()),
+            "strict lease renew still carries printAttemptId Guid");
         var paired = await client.PairAsync("1234-5678", "PC", CancellationToken.None);
         Check(paired.DeviceCredential == "cred-1" && paired.ServerTimeUtc.HasValue && handler.LastAuth == null &&
               handler.LastBody.Contains("agent-code") && !handler.LastBody.Contains("device-cred"),
@@ -1005,8 +1015,21 @@ internal static class Program
         Check(await ambCoordinator.ReturnAmbiguousToServerAsync(ambJob.Id, "operator",
                   "checked: return for reissue", CancellationToken.None,
                   confirmDuplicateRisk: true) &&
-              ambQueue.Snapshot().Single().State == LocalPrintStates.Superseded,
-            "compat Ambiguous null-attempt can Return to server");
+              ambQueue.Snapshot().Single().State == LocalPrintStates.Superseded &&
+              ambApi.Stages.Last() == "Returned" && ambApi.PaperStartedValues.Last(),
+            "compat Ambiguous null-attempt can Return to server with paperStarted=true after bytes");
+        var markerJob = NewJob(703); markerJob.PrintAttemptId = null;
+        var markerApi = new FakeApi { NextJob = markerJob };
+        var markerQueue = new DurablePrintQueue(Path.Combine(dir, "compat-marker-return.json"),
+            allowMissingPrintAttemptId: true);
+        var markerCoordinator = new DurablePrintCoordinator(markerQueue, markerApi,
+            (j, context) => Task.FromResult(DurableExecutionResult.Ambiguous("marker only")),
+            requirePaperStartedAck: false);
+        await markerCoordinator.ReconcileAsync(CancellationToken.None);
+        Check(await markerCoordinator.ReturnAmbiguousToServerAsync(markerJob.Id, "operator",
+                  "zero bytes written", CancellationToken.None) &&
+              markerApi.Stages.Last() == "Returned" && !markerApi.PaperStartedValues.Last(),
+            "Return sends paperStarted=false for marker-only zero-byte job");
         var reissuedNull = NewJob(701); reissuedNull.Id = ambJob.Id;
         reissuedNull.PrintAttemptId = null; reissuedNull.IdempotencyKey = ambJob.IdempotencyKey;
         ambApi.NextJob = reissuedNull;
